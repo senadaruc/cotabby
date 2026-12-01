@@ -172,7 +172,7 @@ final class PixelCaretLocator {
     /// Reused while the display layout it was enumerated under stands; a failed capture drops it
     /// (see `HostBaselineCalibrator.currentShareableContent`, which caches the same way).
     private var shareableContent: SCShareableContent?
-    private var shareableContentLayout: [HostBaselineCalibrator.DisplayLayoutEntry] = []
+    private var shareableContentLayout: [HostBaselineCalibrator.DisplayLayoutEntry]?
     private var retryPolicy = PixelCaptureRetryPolicy()
     private let now: () -> TimeInterval
 
@@ -296,21 +296,30 @@ final class PixelCaretLocator {
                 if Self.dumpsCaptures {
                     Self.dumpCapture(captured, region: region, request: request, analysis: analysis, measurement: measurement)
                 }
+            } catch LocatorError.coolingDown {
+                failure = "cooling-down"
             } catch {
                 failure = "capture: \(error.localizedDescription)"
             }
-            let listeners = self.inFlight.removeValue(forKey: key) ?? []
-            if let measurement {
-                self.store(measurement, for: key)
-                self.recordLatestCapture(measurement, for: request)
-                self.onFreshCapture?(request, measurement)
-            } else {
-                self.failures.insert(key)
-            }
-            Self.log(measurement, failure: failure, request: request, elapsedMilliseconds: Int(Date().timeIntervalSince(started) * 1000))
-            for listener in listeners {
-                listener(measurement)
-            }
+            self.finishCapture(of: request, key: key, measurement: measurement, failure: failure, started: started)
+        }
+    }
+
+    /// Records what a capture found and answers everyone who was waiting on it.
+    private func finishCapture(of request: Request, key: String, measurement: Measurement?, failure: String, started: Date) {
+        let listeners = inFlight.removeValue(forKey: key) ?? []
+        if let measurement {
+            store(measurement, for: key)
+            recordLatestCapture(measurement, for: request)
+            onFreshCapture?(request, measurement)
+        } else if failure != "cooling-down" {
+            // A cooling-down request took no capture, so nothing is known about it: it is asked
+            // about again once the wait has passed instead of being remembered as failed.
+            failures.insert(key)
+        }
+        Self.log(measurement, failure: failure, request: request, elapsedMilliseconds: Int(Date().timeIntervalSince(started) * 1000))
+        for listener in listeners {
+            listener(measurement)
         }
     }
 
@@ -710,7 +719,7 @@ final class PixelCaretLocator {
 
     private func currentShareableContent() async throws -> SCShareableContent {
         let layout = HostBaselineCalibrator.activeDisplayLayout()
-        if let shareableContent, layout == shareableContentLayout { return shareableContent }
+        if let shareableContent, let layout, layout == shareableContentLayout { return shareableContent }
         let content: SCShareableContent = try await withCheckedThrowingContinuation { continuation in
             SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
                 if let error {
