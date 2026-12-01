@@ -18,9 +18,16 @@ final class VisualContextCoordinator {
     private let screenRecordingPermissionProvider: @MainActor () -> Bool
     private let refreshIntervalNanoseconds: UInt64
     private let excerptLifetimeNanoseconds: UInt64
+    private let idleRefreshCutoffSeconds: TimeInterval
     private let now: () -> TimeInterval
     private var configuration = VisualContextConfiguration.default
     private var refreshTask: Task<Void, Never>?
+    /// Refresh cadence for the current session (idle parking and failure backoff). Created when a
+    /// session launches and dropped with it, so a new field always starts at the base interval.
+    private var pacing: VisualContextRefreshPacing?
+    /// True while the session is kept but its refresh is parked because the field went idle. The
+    /// next edit in the same field rearms it; nothing else does, so an untouched field costs nothing.
+    private var isRefreshParked = false
     private var expiryTask: Task<Void, Never>?
     private var excerptCapturedAt: TimeInterval?
     private var activeSessionIdentity: FocusedInputSessionIdentity?
@@ -50,12 +57,14 @@ final class VisualContextCoordinator {
         screenRecordingPermissionProvider: @escaping @MainActor () -> Bool,
         refreshIntervalNanoseconds: UInt64 = 3_000_000_000,
         excerptLifetimeNanoseconds: UInt64 = 6_000_000_000,
+        idleRefreshCutoffSeconds: TimeInterval = VisualContextRefreshPacing.defaultIdleCutoff,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.screenshotContextGenerator = screenshotContextGenerator
         self.screenRecordingPermissionProvider = screenRecordingPermissionProvider
         self.refreshIntervalNanoseconds = refreshIntervalNanoseconds
         self.excerptLifetimeNanoseconds = excerptLifetimeNanoseconds
+        self.idleRefreshCutoffSeconds = idleRefreshCutoffSeconds
         self.now = now
     }
 
@@ -105,6 +114,7 @@ final class VisualContextCoordinator {
 
         switch decision {
         case .ignore:
+            noteFieldActivity(in: snapshotContext)
             return
         case .recoverPermissionThenStart:
             cancel(resetState: true)
@@ -128,6 +138,23 @@ final class VisualContextCoordinator {
             return false
         }
         return reason.localizedCaseInsensitiveContains("Screen Recording")
+    }
+
+    /// Every focus publish for the active field passes through here; an edit (changed field text)
+    /// renews the session's activity and wakes a parked refresh. The wake-up goes through the
+    /// normal refresh task with no delay rather than capturing inline: this runs inside a focus
+    /// publish, and the refresh re-reads live focus, which must not re-enter that publish.
+    private func noteFieldActivity(in snapshotContext: FocusedInputSnapshot) {
+        guard let session = activeAugmentationSession,
+              session.elementIdentifier == snapshotContext.elementIdentifier,
+              session.focusChangeSequence == snapshotContext.focusChangeSequence,
+              pacing?.noteFieldText(snapshotContext.precedingText + snapshotContext.trailingText, at: now()) == true,
+              isRefreshParked else {
+            return
+        }
+        isRefreshParked = false
+        CotabbyLogger.app.debug("Visual context refresh resumed: the field was edited")
+        scheduleRefresh(sessionID: session.sessionID, delayNanoseconds: 0)
     }
 
     /// Arms a debounced session start. Repeated calls for a churning focus replace the pending
@@ -165,6 +192,10 @@ final class VisualContextCoordinator {
         activeSessionIdentity = snapshotContext.sessionIdentity
         latestExcerpt = nil
         status = initialStatus
+        pacing = VisualContextRefreshPacing(
+            startedAt: now(), fieldText: snapshotContext.precedingText + snapshotContext.trailingText
+        )
+        isRefreshParked = false
         publishState()
 
         guard hasPermission else {
@@ -230,15 +261,18 @@ final class VisualContextCoordinator {
                     fieldText: fieldContext.precedingText + fieldContext.trailingText,
                     capturedAt: capturedAt
                 )
+                if activeAugmentationSession?.sessionID == session.sessionID { pacing?.recordCaptureSucceeded() }
             } catch is CancellationError {
                 CotabbyLogger.app.debug("Visual context generation cancelled")
                 return
             } catch let error as ScreenshotContextGenerationError {
                 CotabbyLogger.app.warning("Visual context generation error: \(error.localizedDescription)")
                 setStatus(errorStatus(for: error), for: session.sessionID)
+                recordCaptureFailure(for: session.sessionID)
             } catch {
                 CotabbyLogger.app.error("Visual context generation failed: \(error.localizedDescription)")
                 setStatus(.failed(error.localizedDescription), for: session.sessionID)
+                recordCaptureFailure(for: session.sessionID)
             }
             guard !Task.isCancelled, activeAugmentationSession?.sessionID == session.sessionID else { return }
             visualContextTask = nil
@@ -246,16 +280,40 @@ final class VisualContextCoordinator {
         }
     }
 
+    /// Counts a failed capture toward the backoff, for the session it belonged to only.
+    private func recordCaptureFailure(for sessionID: UUID) {
+        guard activeAugmentationSession?.sessionID == sessionID else { return }
+        pacing?.recordCaptureFailed()
+        if let failures = pacing?.consecutiveFailures, failures > 1 {
+            CotabbyLogger.app.debug("Visual context capture failed \(failures) times in a row; backing off")
+        }
+    }
+
     /// One timer per field, rearmed only after capture completes: slow OCR cannot accumulate jobs.
     /// Refresh uses the same engine-specific crop and limits as the initial capture. In particular,
     /// enabling endpoint refresh does not widen what can reach a network request.
-    private func scheduleRefresh(sessionID: UUID) {
+    ///
+    /// The wait comes from `VisualContextRefreshPacing` (longer after consecutive failures) unless
+    /// the caller passes one, and a timer that fires after the field went idle parks the refresh
+    /// instead of capturing. The session and its excerpt stay; the excerpt still ages out on its
+    /// own clock, so a parked session never feeds stale screen text to a request.
+    private func scheduleRefresh(sessionID: UUID, delayNanoseconds: UInt64? = nil) {
         guard refreshContextProvider != nil else { return }
-        let delay = refreshIntervalNanoseconds
+        let delay = delayNanoseconds
+            ?? pacing?.refreshDelay(baseNanoseconds: refreshIntervalNanoseconds)
+            ?? refreshIntervalNanoseconds
         refreshTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: delay) } catch { return }
             guard let self, !Task.isCancelled,
                   let session = self.activeAugmentationSession, session.sessionID == sessionID else { return }
+            // Checked before the load pause below, so a paused session that goes idle parks too
+            // instead of polling the pause every interval.
+            if let pacing = self.pacing, pacing.isIdle(at: self.now(), cutoff: self.idleRefreshCutoffSeconds) {
+                self.refreshTask = nil
+                self.isRefreshParked = true
+                CotabbyLogger.app.debug("Visual context refresh parked: the field has not been edited recently")
+                return
+            }
             // Screen text withheld for load: skip this capture and keep the session. The excerpt
             // still expires on its own clock, so nothing stale reaches a request meanwhile.
             if self.refreshPausedProvider?() == true {
@@ -291,6 +349,8 @@ final class VisualContextCoordinator {
         lastReadScreenText = nil
         refreshTask?.cancel()
         refreshTask = nil
+        pacing = nil
+        isRefreshParked = false
         pendingStartTask?.cancel()
         pendingStartTask = nil
         pendingStartContext = nil
