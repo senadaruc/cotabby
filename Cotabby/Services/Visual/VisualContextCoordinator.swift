@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Logging
 
@@ -20,6 +21,9 @@ final class VisualContextCoordinator {
     private let excerptLifetimeNanoseconds: UInt64
     private let idleRefreshCutoffSeconds: TimeInterval
     private let now: () -> TimeInterval
+    /// Seconds since the user last pressed a key: a field's text changing counts as an edit only
+    /// right after one (see `VisualContextRefreshPacing.keystrokeWindow`).
+    private let secondsSinceKeyDown: () -> TimeInterval
     private var configuration = VisualContextConfiguration.default
     private var refreshTask: Task<Void, Never>?
     /// Refresh cadence for the current session (idle parking and failure backoff). Created when a
@@ -58,7 +62,11 @@ final class VisualContextCoordinator {
         refreshIntervalNanoseconds: UInt64 = 3_000_000_000,
         excerptLifetimeNanoseconds: UInt64 = 6_000_000_000,
         idleRefreshCutoffSeconds: TimeInterval = VisualContextRefreshPacing.defaultIdleCutoff,
-        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        // Session-wide input idle time; `CGEventSource` answers it without any extra permission.
+        secondsSinceKeyDown: @escaping () -> TimeInterval = {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        }
     ) {
         self.screenshotContextGenerator = screenshotContextGenerator
         self.screenRecordingPermissionProvider = screenRecordingPermissionProvider
@@ -66,6 +74,7 @@ final class VisualContextCoordinator {
         self.excerptLifetimeNanoseconds = excerptLifetimeNanoseconds
         self.idleRefreshCutoffSeconds = idleRefreshCutoffSeconds
         self.now = now
+        self.secondsSinceKeyDown = secondsSinceKeyDown
     }
 
     /// Starts one screenshot-derived augmentation session per focused field.
@@ -140,15 +149,19 @@ final class VisualContextCoordinator {
         return reason.localizedCaseInsensitiveContains("Screen Recording")
     }
 
-    /// Every focus publish for the active field passes through here; an edit (changed field text)
-    /// renews the session's activity and wakes a parked refresh. The wake-up goes through the
+    /// Every focus publish for the active field passes through here; an edit (changed field text
+    /// right after a key press) renews the session's activity and wakes a parked refresh. The wake-up goes through the
     /// normal refresh task with no delay rather than capturing inline: this runs inside a focus
     /// publish, and the refresh re-reads live focus, which must not re-enter that publish.
     private func noteFieldActivity(in snapshotContext: FocusedInputSnapshot) {
         guard let session = activeAugmentationSession,
               session.elementIdentifier == snapshotContext.elementIdentifier,
               session.focusChangeSequence == snapshotContext.focusChangeSequence,
-              pacing?.noteFieldText(snapshotContext.precedingText + snapshotContext.trailingText, at: now()) == true,
+              pacing?.noteFieldText(
+                  snapshotContext.precedingText + snapshotContext.trailingText,
+                  at: now(),
+                  secondsSinceKeyDown: secondsSinceKeyDown()
+              ) == true,
               isRefreshParked else {
             return
         }
