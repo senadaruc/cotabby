@@ -194,6 +194,29 @@ final class TypingHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.recordCount, 1)
     }
 
+    /// Leaving a field asks for a debounced rebuild rather than an immediate one; after a burst of
+    /// field switches the recorded writing still becomes searchable once the debounce passes.
+    func test_aBurstOfRecordedFieldsBecomesSearchableAfterTheDebounce() async {
+        let store = TypingHistoryStore(
+            vault: makeVault(), userDefaults: defaults, loadsArchive: false, rebuildDebounce: .milliseconds(100)
+        )
+        Self.retained.append(store)
+        store.setUsingHistory(true)
+        store.setRecording(true)
+        for field in 0..<6 {
+            store.observe(focus(
+                "Topic \(field): the pilot with Sentinel is going well.\nThanks!\nBest regards, Alex", element: "field-\(field)"
+            )) { true }
+        }
+        store.observe(focus("", element: "elsewhere")) { true }
+        XCTAssertEqual(store.recordCount, 6)
+
+        let request = CotabbyTestFixtures.suggestionRequest(precedingText: "Thanks!\nBest regards, ")
+        XCTAssertNil(store.phraseContinuation(for: request, engine: .appleIntelligence), "Not rebuilt before the debounce")
+        await waitUntil { store.phraseContinuation(for: request, engine: .appleIntelligence) != nil }
+        XCTAssertEqual(store.phraseContinuation(for: request, engine: .appleIntelligence), "Alex")
+    }
+
     func test_recordingSkipsSecureFieldsExcludedAppsAndDisallowedContexts() {
         let store = makeStore()
         store.setRecording(true)
