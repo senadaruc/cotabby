@@ -60,6 +60,15 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// The one pending wake-up for a debounced rebuild, replaced whenever the deadline moves.
     private var rebuildWakeTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    /// True from scheduling a background save until its delay ends (or it is cancelled). Changes in
+    /// that window ride along with it, because it snapshots the records only when it wakes.
+    private var isSaveScheduled = false
+    /// How long after the first unsaved change a background save runs; injectable so tests need not
+    /// wait. Every save rewrites the whole archive (tens of megabytes when full), so it is not
+    /// moved by later changes: steady typing saves at most once per delay instead of once per pause.
+    /// The termination `flush()` writes whatever is left, so only a crash or a forced kill can lose
+    /// changes, at most this delay's worth.
+    private let saveDelayNanoseconds: UInt64
     private var activeRecording: ActiveRecording?
     /// Recently finished fields, by field key. When the user returns to one (or Accessibility
     /// briefly reported it unsupported), recording resumes into the same record instead of
@@ -98,11 +107,13 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         vault: TypingHistoryVault = .standard(),
         userDefaults: UserDefaults = .standard,
         loadsArchive: Bool = true,
+        saveDelayNanoseconds: UInt64 = 30_000_000_000,
         rebuildDebounce: Duration = .milliseconds(2_500)
     ) {
         self.vault = vault
         self.writer = TypingHistoryWriter(vault: vault)
         self.userDefaults = userDefaults
+        self.saveDelayNanoseconds = saveDelayNanoseconds
         // The cap keeps steady field switching from postponing new history indefinitely.
         rebuildSchedule = TypingHistoryRebuildSchedule(debounce: rebuildDebounce, maximumDelay: .seconds(20))
         preferences = TypingHistoryPreferences(
@@ -174,7 +185,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// left for a debounced background save.
     func flush() {
         guard status == .ready else { return }
-        saveTask?.cancel()
+        cancelScheduledSave()
         materializeActiveRecording()
         saveSequence += 1
         do {
@@ -185,11 +196,15 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     }
 
     private func scheduleSave() {
-        guard status == .ready else { return }
-        saveTask?.cancel()
+        guard status == .ready, !isSaveScheduled else { return }
+        isSaveScheduled = true
+        let delay = saveDelayNanoseconds
         saveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: delay)
+            // Cancelled by `flush()` or Delete All, which clear `isSaveScheduled` themselves; doing
+            // it here too could clear the flag of a save scheduled after the cancellation.
             guard let self, !Task.isCancelled else { return }
+            self.isSaveScheduled = false
             self.materializeActiveRecording()
             self.saveSequence += 1
             let snapshot = self.records
@@ -204,6 +219,12 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
                 CotabbyLogger.app.error("Typing history could not be saved: \(error)")
             }
         }
+    }
+
+    /// Stops a background save that has not started writing yet.
+    private func cancelScheduledSave() {
+        saveTask?.cancel()
+        isSaveScheduled = false
     }
 
     /// Asks for the index and phrase table to be rebuilt; `rebuildSchedule` decides when.
@@ -459,7 +480,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
 
     /// Removes every record, the encrypted file, and its Keychain key.
     func deleteAll() {
-        saveTask?.cancel()
+        cancelScheduledSave()
         persistenceGeneration += 1
         activeRecording = nil
         recentRecordings = [:]

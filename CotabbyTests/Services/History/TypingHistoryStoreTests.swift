@@ -283,6 +283,28 @@ final class TypingHistoryStoreTests: XCTestCase {
 
     // MARK: - Review fixes
 
+    /// The background save runs a fixed delay after the first unsaved change; later keystrokes ride
+    /// along instead of pushing it back, so steady typing cannot keep history unsaved indefinitely.
+    func test_steadyTypingDoesNotPostponeTheBackgroundSave() async throws {
+        let vault = makeVault()
+        let store = TypingHistoryStore(
+            vault: vault, userDefaults: defaults, loadsArchive: false, saveDelayNanoseconds: 200_000_000
+        )
+        Self.retained.append(store)
+        store.setRecording(true)
+        var text = "Hi Alex, the pilot with Sentinel is ready"
+        store.observe(focus(text, element: "body")) { true }
+        // About 600 ms of typing with no pause anywhere near the save delay.
+        for _ in 0..<12 {
+            text += " and more"
+            store.observe(focus(text, element: "body")) { true }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.fileURL.path), "Saved while typing continued")
+        XCTAssertEqual(try vault.load().count, 1)
+    }
+
     func test_aSaveCapturedBeforeDeleteAllIsNeverWritten() throws {
         let vault = makeVault()
         let writer = TypingHistoryWriter(vault: vault)
