@@ -16,29 +16,28 @@ import ScreenCaptureKit
 /// through `FocusTrackingModel`/`FocusTracker` as a `TerminalCursorProviding`. MainActor state; the
 /// capture is async and the pixel scan runs on a detached task, so the main actor never blocks.
 ///
-/// Cost: one capture of the terminal's text area per change, at most every `minimumInterval`, only
-/// while such a terminal is focused. Ghostty's cursor blinks, so a capture can miss it; the previous
-/// fix is then kept, and the next change captures again.
+/// Cost: one measurement when a text area is focused, then more only while the user types there
+/// (`TerminalCursorCapturePacing` owns those rules and their measured reason). Ghostty's cursor
+/// blinks, so a capture can miss it; the previous fix is then kept, and later attempts back off.
 @MainActor
 final class TerminalCursorTracker: TerminalCursorProviding {
     /// Called on the main actor after a capture produced a new fix.
     var onFixUpdated: (() -> Void)?
 
-    /// Captures run no more often than this while text keeps changing (a spinner redraws often).
-    static let minimumInterval: TimeInterval = 0.25
-    /// A fix older than this is re-measured even with unchanged text: a cursor moved with the arrow
-    /// keys changes no text.
-    static let refreshAge: TimeInterval = 1.0
     /// Captures tried per measurement before giving up on a blinked-off cursor, and the gap between
     /// them: four over 450 ms always land inside one visible phase of a one-second blink.
     static let captureAttempts = 4
     static let retryDelayNanoseconds: UInt64 = 150_000_000
 
     private let loadConfiguration: () -> GhosttyConfiguration
+    /// Monotonic seconds (system uptime), injected for tests.
+    private let now: () -> TimeInterval
+    /// Seconds since the user last pressed a key anywhere in the session. The tracker is only asked
+    /// while a cursorless terminal is focused, so in practice that is a key typed into it.
+    private let secondsSinceKeyDown: () -> TimeInterval
     private var fix: TerminalCursorFix?
     private var fixKey: Key?
-    private var lastTextLength: Int?
-    private var lastCaptureStart: Date?
+    private var pacing = TerminalCursorCapturePacing()
     private var captureInFlight = false
 
     /// What a fix is valid for: the same process and text area (a moved or resized window lays out
@@ -48,8 +47,17 @@ final class TerminalCursorTracker: TerminalCursorProviding {
         let elementFrame: CGRect
     }
 
-    init(loadConfiguration: @escaping () -> GhosttyConfiguration = { GhosttyConfiguration.load() }) {
+    init(
+        loadConfiguration: @escaping () -> GhosttyConfiguration = { GhosttyConfiguration.load() },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        // `CGEventSource` reports the session's input idle time without any extra permission.
+        secondsSinceKeyDown: @escaping () -> TimeInterval = {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        }
+    ) {
         self.loadConfiguration = loadConfiguration
+        self.now = now
+        self.secondsSinceKeyDown = secondsSinceKeyDown
     }
 
     func cursorFix(processIdentifier: pid_t, elementFrame: CGRect, textLength: Int) -> TerminalCursorFix? {
@@ -57,14 +65,12 @@ final class TerminalCursorTracker: TerminalCursorProviding {
         if fixKey != key {
             fix = nil
             fixKey = key
-            lastTextLength = nil
+            pacing = TerminalCursorCapturePacing()
         }
-        let now = Date()
-        let changed = textLength != lastTextLength
-        let stale = fix.map { now.timeIntervalSince($0.measuredAt) > Self.refreshAge } ?? true
-        let rested = lastCaptureStart.map { now.timeIntervalSince($0) >= Self.minimumInterval } ?? true
-        if !captureInFlight, rested, changed || stale {
-            lastTextLength = textLength
+        let time = now()
+        if !captureInFlight,
+           pacing.shouldCapture(at: time, textLength: textLength, secondsSinceKeyDown: secondsSinceKeyDown()) {
+            pacing.noteCaptureStarted(at: time, textLength: textLength)
             startCapture(for: key)
         }
         return fix
@@ -72,7 +78,6 @@ final class TerminalCursorTracker: TerminalCursorProviding {
 
     private func startCapture(for key: Key) {
         captureInFlight = true
-        lastCaptureStart = Date()
         let configuration = loadConfiguration()
         Task { [weak self] in
             let outcome = await Self.measure(key: key, configuration: configuration)
@@ -100,11 +105,12 @@ final class TerminalCursorTracker: TerminalCursorProviding {
             // A capture for a text area that is no longer focused must not overwrite the new one.
             guard self.fixKey == key else { return }
             guard let measured else {
-                // Missed (a blink, or the cursor was hidden): try again on the next poll instead of
-                // waiting for the text to change.
-                self.lastTextLength = nil
+                // Missed (a blink, or the cursor was hidden by a running program): the pacing waits
+                // longer before each further attempt instead of retrying on the next poll.
+                self.pacing.noteCaptureFailed()
                 return
             }
+            self.pacing.noteCaptureSucceeded(at: self.now())
             self.fix = measured
             self.onFixUpdated?()
         }
