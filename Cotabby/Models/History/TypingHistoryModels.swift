@@ -39,9 +39,16 @@ nonisolated struct TypingHistoryRecord: Codable, Equatable, Sendable, Identifiab
     var typedLength: Int? = nil
 
     /// The part of `text` the user wrote themselves.
+    ///
+    /// Read for every record on each search rebuild, so it avoids counting all of `text`'s
+    /// graphemes: a UTF-8 length at or below `typedLength` already means the whole text was typed
+    /// (each character is at least one byte), and otherwise only the typed prefix is walked.
     var typedText: String {
-        guard let typedLength, typedLength < text.count else { return text }
-        return String(text.prefix(typedLength))
+        guard let typedLength, typedLength < text.utf8.count,
+              let end = text.index(text.startIndex, offsetBy: typedLength, limitedBy: text.endIndex),
+              end != text.endIndex
+        else { return text }
+        return String(text[..<end])
     }
 }
 
