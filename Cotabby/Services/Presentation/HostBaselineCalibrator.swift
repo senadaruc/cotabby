@@ -145,7 +145,12 @@ final class HostBaselineCalibrator {
     /// Callers waiting on a measurement in flight, per key. A present that arrives while the
     /// generation-time prewarm is still capturing joins its measurement instead of being dropped.
     private var waiters: [Key: [@MainActor (Calibration) -> Void]] = [:]
+    /// Reused for as long as the display layout it was enumerated under stands (see
+    /// `currentShareableContent`); a failed capture drops it.
     private var shareableContent: SCShareableContent?
+    private var shareableContentLayout: [DisplayLayoutEntry] = []
+    private var retryPolicy = PixelCaptureRetryPolicy()
+    private let now: () -> TimeInterval
 
     private let permissionCheck: () -> Bool
 
@@ -154,8 +159,12 @@ final class HostBaselineCalibrator {
     // allocated"). Nothing here needs main-actor cleanup, so a nonisolated deinit is equivalent.
     nonisolated deinit {}
 
-    init(permissionCheck: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() }) {
+    init(
+        permissionCheck: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.permissionCheck = permissionCheck
+        self.now = now
     }
 
     /// The measured baseline offset from the caret box top for this line, if already known.
@@ -270,6 +279,11 @@ final class HostBaselineCalibrator {
             }.value
             if attemptTypeface { typefaceSearchInFlight = false }
             deliver(analysis, for: request, started: started)
+        } catch CalibrationError.coolingDown {
+            // Captures have been failing and the retry wait has not passed: nothing was captured,
+            // and the failure that started the wait was already logged.
+            waiters.removeValue(forKey: request.key)
+            if attemptTypeface { typefaceSearchInFlight = false }
         } catch {
             waiters.removeValue(forKey: request.key)
             if attemptTypeface { typefaceSearchInFlight = false }
@@ -507,7 +521,25 @@ final class HostBaselineCalibrator {
     /// Chrome's address bar, glyph stems came back four pixels wide instead of three and no
     /// candidate face correlated above 0.3, while a pixel-aligned screenshot of the same text
     /// scored 0.95. Whole pixels in, the copy is exact.
+    ///
+    /// A failed capture drops the cached shareable content, whatever the error: a stale enumeration
+    /// is the likeliest cause, and the next attempt then enumerates afresh. Failures in a row space
+    /// the next attempt out (`PixelCaptureRetryPolicy`) instead of paying a ScreenCaptureKit round
+    /// trip on every keystroke for a capture that keeps failing.
     private func capture(_ requested: CGRect) async throws -> (CapturedStrip, CGRect) {
+        guard retryPolicy.allowsCapture(at: now()) else { throw CalibrationError.coolingDown }
+        do {
+            let result = try await captureUnchecked(requested)
+            retryPolicy.noteSuccess()
+            return result
+        } catch {
+            shareableContent = nil
+            retryPolicy.noteFailure(at: now())
+            throw error
+        }
+    }
+
+    private func captureUnchecked(_ requested: CGRect) async throws -> (CapturedStrip, CGRect) {
         let content = try await currentShareableContent()
         let desktop = NSScreen.screens.map(\.frame).reduce(into: CGRect.null) { $0 = $0.union($1) }
         let scale = NSScreen.screens.first { $0.frame.contains(CGPoint(x: requested.midX, y: requested.midY)) }?.backingScaleFactor ?? 2
@@ -540,8 +572,16 @@ final class HostBaselineCalibrator {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    /// Enumerating shareable content costs tens of milliseconds, so an answer is reused for as long
+    /// as the display layout it was taken under stands. Its displays carry the frames and IDs of
+    /// that moment: kept across a display change (one reconnected, rearranged, rescaled), a strip on
+    /// screen falls outside every stale frame (`noDisplay`) or is aimed at a display that no longer
+    /// exists (ScreenCaptureKit fails to start the stream). Measured 2026-12-01: once that happened,
+    /// every calibration failed, about one a keystroke, until the app quit. Reading the active
+    /// display list is a few microseconds, so the layout is checked on every capture.
     private func currentShareableContent() async throws -> SCShareableContent {
-        if let shareableContent {
+        let layout = Self.activeDisplayLayout()
+        if let shareableContent, layout == shareableContentLayout {
             return shareableContent
         }
         let content: SCShareableContent = try await withCheckedThrowingContinuation { continuation in
@@ -556,7 +596,25 @@ final class HostBaselineCalibrator {
             }
         }
         shareableContent = content
+        shareableContentLayout = layout
         return content
+    }
+
+    /// One active display as Core Graphics reports it: its ID and its bounds in global coordinates.
+    struct DisplayLayoutEntry: Equatable {
+        let id: CGDirectDisplayID
+        let bounds: CGRect
+    }
+
+    /// The active displays' IDs and bounds, in Core Graphics' order. Empty when the list cannot be
+    /// read, which never matches a cached layout taken while it could. Shared with
+    /// `PixelCaretLocator`, which caches shareable content the same way.
+    nonisolated static func activeDisplayLayout() -> [DisplayLayoutEntry] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { DisplayLayoutEntry(id: $0, bounds: CGDisplayBounds($0)) }
     }
 
     private static func captureImage(filter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
@@ -640,5 +698,7 @@ final class HostBaselineCalibrator {
     enum CalibrationError: Error {
         case noDisplay
         case noImage
+        /// Captures have been failing and the retry wait (`PixelCaptureRetryPolicy`) has not passed.
+        case coolingDown
     }
 }

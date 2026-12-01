@@ -169,7 +169,12 @@ final class PixelCaretLocator {
     private var latestCaptures: [String: (request: Request, measurement: Measurement)] = [:]
     private var latestCaptureOrder: [String] = []
     private var inFlight: [String: [@MainActor (Measurement?) -> Void]] = [:]
+    /// Reused while the display layout it was enumerated under stands; a failed capture drops it
+    /// (see `HostBaselineCalibrator.currentShareableContent`, which caches the same way).
     private var shareableContent: SCShareableContent?
+    private var shareableContentLayout: [HostBaselineCalibrator.DisplayLayoutEntry] = []
+    private var retryPolicy = PixelCaptureRetryPolicy()
+    private let now: () -> TimeInterval
 
     // Xcode 26.0-26.3 emits an isolated deinit for a stored-property @MainActor class whose
     // teardown double-frees when a test-scoped instance deallocates ("pointer being freed was not
@@ -180,8 +185,12 @@ final class PixelCaretLocator {
     /// or carried-forward one), so the overlay can fit the host's advance from real reads only.
     var onFreshCapture: (@MainActor (Request, Measurement) -> Void)?
 
-    init(permissionCheck: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() }) {
+    init(
+        permissionCheck: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.permissionCheck = permissionCheck
+        self.now = now
     }
 
     func cachedMeasurement(for request: Request) -> Measurement? {
@@ -652,7 +661,22 @@ final class PixelCaretLocator {
         let scale: CGFloat
     }
 
+    /// A failed capture drops the cached shareable content and spaces the next attempt out, as in
+    /// `HostBaselineCalibrator.capture`.
     private func capture(_ requested: CGRect) async throws -> (Captured, CGRect) {
+        guard retryPolicy.allowsCapture(at: now()) else { throw LocatorError.coolingDown }
+        do {
+            let result = try await captureUnchecked(requested)
+            retryPolicy.noteSuccess()
+            return result
+        } catch {
+            shareableContent = nil
+            retryPolicy.noteFailure(at: now())
+            throw error
+        }
+    }
+
+    private func captureUnchecked(_ requested: CGRect) async throws -> (Captured, CGRect) {
         let content = try await currentShareableContent()
         let desktop = NSScreen.screens.map(\.frame).reduce(into: CGRect.null) { $0 = $0.union($1) }
         let scale = NSScreen.screens.first { $0.frame.contains(CGPoint(x: requested.midX, y: requested.midY)) }?.backingScaleFactor ?? 2
@@ -685,7 +709,8 @@ final class PixelCaretLocator {
     }
 
     private func currentShareableContent() async throws -> SCShareableContent {
-        if let shareableContent { return shareableContent }
+        let layout = HostBaselineCalibrator.activeDisplayLayout()
+        if let shareableContent, layout == shareableContentLayout { return shareableContent }
         let content: SCShareableContent = try await withCheckedThrowingContinuation { continuation in
             SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
                 if let error {
@@ -698,12 +723,15 @@ final class PixelCaretLocator {
             }
         }
         shareableContent = content
+        shareableContentLayout = layout
         return content
     }
 
     private enum LocatorError: Error {
         case noDisplay
         case noImage
+        /// Captures have been failing and the retry wait (`PixelCaptureRetryPolicy`) has not passed.
+        case coolingDown
     }
 
     // MARK: - Capture dumps (developer diagnostics)
