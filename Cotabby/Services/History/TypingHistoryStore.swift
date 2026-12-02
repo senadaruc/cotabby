@@ -14,9 +14,11 @@ import Logging
 ///
 /// Concurrency: everything mutable is `@MainActor`. Expensive work runs on detached tasks against
 /// value copies: decrypting and encrypting the archive (`TypingHistoryVault`) and building the index
-/// and phrase table. A rebuild reads every record, so `TypingHistoryRebuildSchedule` keeps them rare
-/// and one at a time; each carries a generation number so one started before Delete All is
-/// discarded.
+/// and phrase table. A full build reads every record, so it runs only at launch, after an import, and
+/// once more than `maximumPatchedRecords` records changed since the last one, one at a time
+/// (`TypingHistoryRebuildSchedule`). Leaving a field instead patches the last full build with the
+/// records changed since, which costs milliseconds. Each build and patch carries a generation
+/// number so one started before Delete All (or before a newer full build) is discarded.
 @MainActor
 final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     enum Status: Equatable {
@@ -52,8 +54,31 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     private var saveSequence = 0
     private let userDefaults: UserDefaults
     private var records: [TypingHistoryRecord] = []
-    private var index: TypingHistoryIndex?
-    private var phrases: TypingHistoryPhrasePredictor?
+    /// Built together from one snapshot of `records` and replaced together, so examples and phrase
+    /// shortcuts never describe two different versions of the history. Nil until the first build
+    /// finishes and after Delete All. Either `base` itself or `base` patched with later changes.
+    private var search: SearchStructures?
+    /// The latest full build, and the version of each record it was built from: a patch takes
+    /// those versions back out before adding the current ones.
+    private var base: (search: SearchStructures, records: [UUID: TypingHistoryRecord])?
+    /// Records added, edited, or removed since `base` was built: what the next patch covers.
+    private var changedSinceBase: Set<UUID> = []
+    /// Changes since the full build in flight took its snapshot; they become `changedSinceBase`
+    /// when it lands. Nil while no full build runs.
+    private var changedSinceRebuildStarted: Set<UUID>?
+    /// The record left out of the latest build or patch because it was being typed in; once focus
+    /// leaves it, it is patched back in even if it did not change.
+    private var recordLeftOutOfSearch: UUID?
+    /// Bumped whenever `search` is replaced or dropped, so a background patch that started earlier
+    /// (from an older base, or from records since removed) is discarded instead of published.
+    private var searchVersion = 0
+    /// One patch at a time; a request meanwhile runs one more when it ends.
+    private var isPatching = false
+    private var isPatchOwed = false
+    /// Past this many changed records a full build replaces the patch. A patch re-reads every
+    /// changed record on each field switch, so it must stay small; at the measured rate (about 15
+    /// new records an hour of steady writing) this is a full build every several hours.
+    static let maximumPatchedRecords = 128
     private var rebuildGeneration = 0
     /// When to rebuild: never two at once, a burst of field switches folded into one.
     private var rebuildSchedule: TypingHistoryRebuildSchedule
@@ -82,6 +107,20 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// The examples most recently handed to a prompt, per field, so a new ranking that still rates
     /// them highly keeps the prompt (and its KV cache) unchanged. Cleared with `exampleCache`.
     private var shownExamples: (fieldKey: UInt64, examples: [String])?
+
+    nonisolated private struct SearchStructures: Sendable {
+        let index: TypingHistoryIndex
+        let phrases: TypingHistoryPhrasePredictor
+
+        /// This build with `adding` (current versions) in and `removing` (the versions it was built
+        /// from) out. Shares the build's tables; only the changed records are read.
+        func patched(adding: [TypingHistoryRecord], removing: [TypingHistoryRecord]) -> SearchStructures {
+            SearchStructures(
+                index: index.patched(adding: adding, removing: Set(removing.map(\.id)).union(adding.map(\.id))),
+                phrases: phrases.patched(adding: adding, removing: removing)
+            )
+        }
+    }
 
     /// The field being typed in right now. Its raw text is kept here and only scrubbed and copied
     /// into `records` when saving or when focus moves on, so recording costs a string comparison
@@ -136,8 +175,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         guard preferences.isUsingHistory != enabled else { return }
         preferences.isUsingHistory = enabled
         userDefaults.set(enabled, forKey: DefaultsKey.isUsingHistory)
-        exampleCache = nil
-        shownExamples = nil
+        invalidateExamples()
     }
 
     func setRecording(_ enabled: Bool) {
@@ -254,29 +292,39 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// Rebuilds the index and phrase table off the main actor from a copy of the records as they
     /// are now. The field being typed in is left out so the user's unfinished draft never becomes
     /// its own example. When the build ends the schedule hears of it, and starts the one follow-up
-    /// that requests made meanwhile are owed.
+    /// that requests made meanwhile are owed; what changed while it ran is then patched on top.
     private func startRebuild(coalescedRequests: Int) {
         rebuildGeneration += 1
         let generation = rebuildGeneration
         let activeID = activeRecording?.recordID
         let snapshot = records.filter { $0.id != activeID }
+        // The field left out has to come back in by a patch once focus leaves it.
+        changedSinceRebuildStarted = activeID.map { [$0] } ?? []
+        recordLeftOutOfSearch = activeID
         Task { [weak self] in
-            let (index, phrases, indexDuration, phrasesDuration) = await Task.detached(priority: .utility) {
+            let (built, baseRecords, indexDuration, phrasesDuration) = await Task.detached(priority: .utility) {
                 let clock = ContinuousClock()
                 let indexStart = clock.now
                 let index = TypingHistoryIndex(records: snapshot)
                 let phrasesStart = clock.now
                 let phrases = TypingHistoryPhrasePredictor(records: snapshot)
-                return (index, phrases, phrasesStart - indexStart, clock.now - phrasesStart)
+                let phrasesEnd = clock.now
+                // Duplicate IDs should not exist; if they ever do, keep one rather than trap.
+                let baseRecords = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { _, later in later })
+                return (
+                    SearchStructures(index: index, phrases: phrases), baseRecords,
+                    phrasesStart - indexStart, phrasesEnd - phrasesStart
+                )
             }.value
             guard let self else { return }
-            // Delete All ran while this was building: its records are gone.
+            // Delete All, or a removal that had to be searchable at once, ran while this was
+            // building: its snapshot holds records that are gone.
             let isCurrent = generation == self.rebuildGeneration
             if isCurrent {
-                self.index = index
-                self.phrases = phrases
-                self.exampleCache = nil
-                self.shownExamples = nil
+                self.base = (built, baseRecords)
+                self.changedSinceBase = self.changedSinceRebuildStarted ?? []
+                self.changedSinceRebuildStarted = nil
+                self.publish(built)
             }
             CotabbyLogger.app.debug("Typing history search rebuilt", metadata: [
                 "stage": .string("history-rebuild"),
@@ -287,6 +335,121 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
                 "discarded": .stringConvertible(!isCurrent)
             ])
             self.apply(self.rebuildSchedule.rebuildFinished(now: .now))
+            if isCurrent, !self.changedSinceBase.isEmpty {
+                self.refreshSearch(.debounced)
+            }
+        }
+    }
+
+    private func publish(_ structures: SearchStructures?) {
+        search = structures
+        searchVersion += 1
+        invalidateExamples()
+    }
+
+    private func invalidateExamples() {
+        exampleCache = nil
+        shownExamples = nil
+    }
+
+    /// Takes records that were just removed out of search before returning, for writing the user
+    /// asked to forget. Waiting for a background patch or build would leave it searchable
+    /// meanwhile, and a full build already in flight took its snapshot while the records were still
+    /// there, so that build is discarded, as Delete All does, and run again. A removal too large to
+    /// patch at once turns search off until the new full build lands.
+    private func removeFromSearchNow() {
+        if changedSinceRebuildStarted != nil {
+            rebuildGeneration += 1
+            changedSinceRebuildStarted = nil
+            requestRebuild(.immediate)
+        }
+        guard changedSinceBase.count <= Self.maximumPatchedRecords else {
+            publish(nil)
+            requestRebuild(.immediate)
+            return
+        }
+        guard let inputs = patchInputs() else { return }
+        publish(inputs.patched())
+    }
+
+    /// What a patch of the last full build needs: the records changed since in their current
+    /// versions (the field being typed in left out, as in a full build) and in the versions the
+    /// build read. Nil before the first full build.
+    private func patchInputs() -> PatchInputs? {
+        guard let base else { return nil }
+        let activeID = activeRecording?.recordID
+        recordLeftOutOfSearch = activeID
+        var changed = changedSinceBase
+        if let activeID { changed.insert(activeID) }
+        let adding = records.filter { changed.contains($0.id) && $0.id != activeID }
+        let removing = changed.compactMap { base.records[$0] }
+        return PatchInputs(base: base.search, adding: adding, removing: removing)
+    }
+
+    nonisolated private struct PatchInputs: Sendable {
+        let base: SearchStructures
+        let adding: [TypingHistoryRecord]
+        let removing: [TypingHistoryRecord]
+
+        func patched() -> SearchStructures {
+            base.patched(adding: adding, removing: removing)
+        }
+    }
+
+    /// Notes that a record was added, edited, or removed, for the next patch.
+    private func markChanged(_ recordID: UUID) {
+        changedSinceBase.insert(recordID)
+        changedSinceRebuildStarted?.insert(recordID)
+    }
+
+    /// Makes the latest changes searchable: a patch over the last full build when that is small,
+    /// otherwise a full build (`urgency` says how soon).
+    private func refreshSearch(_ urgency: TypingHistoryRebuildSchedule.Urgency) {
+        // A full build in flight lands with a patch of whatever changed while it ran.
+        guard changedSinceRebuildStarted == nil else { return }
+        guard base != nil, changedSinceBase.count <= Self.maximumPatchedRecords else {
+            requestRebuild(urgency)
+            return
+        }
+        guard !isPatching else {
+            isPatchOwed = true
+            return
+        }
+        startPatch()
+    }
+
+    /// Layers every record changed since the last full build over it, off the main actor. The
+    /// field being typed in is left out, as in a full build. Replaces any earlier patch.
+    private func startPatch() {
+        guard let inputs = patchInputs() else { return }
+        isPatching = true
+        let version = searchVersion
+        Task { [weak self] in
+            let (patched, duration) = await Task.detached(priority: .utility) {
+                let clock = ContinuousClock()
+                let start = clock.now
+                let patched = inputs.patched()
+                return (patched, clock.now - start)
+            }.value
+            guard let self else { return }
+            self.isPatching = false
+            // Delete All, a newer full build, or a removal patched in at once replaced the search
+            // this patch was made from.
+            let isCurrent = version == self.searchVersion
+            if isCurrent {
+                self.publish(patched)
+            }
+            CotabbyLogger.app.debug("Typing history search patched", metadata: [
+                "stage": .string("history-patch"),
+                "added": .stringConvertible(inputs.adding.count),
+                "removed": .stringConvertible(inputs.removing.count),
+                "patch_ms": .stringConvertible(Self.milliseconds(duration)),
+                "discarded": .stringConvertible(!isCurrent)
+            ])
+            if self.isPatchOwed {
+                self.isPatchOwed = false
+                self.refreshSearch(.debounced)
+            }
         }
     }
 
@@ -366,7 +529,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     /// Commits the active field to `records` and makes it searchable. Called when focus moves to
     /// another field, recording stops, or the app is no longer eligible.
     private func finishActiveRecording() {
-        guard activeRecording != nil else { return }
+        guard let leaving = activeRecording else { return }
         let changed = materializeActiveRecording()
         if let finished = activeRecording {
             recentRecordings[finished.fieldKey] = finished
@@ -378,9 +541,12 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         activeRecording = nil
         if changed {
             scheduleSave()
-            // Debounced: someone switching fields every few seconds pays for one rebuild per
-            // burst, not one per field.
-            requestRebuild(.debounced)
+            // Usually a patch of the few records changed since the last full build; a full build,
+            // when one is due, is debounced so a burst of field switches pays for one.
+            refreshSearch(.debounced)
+        } else if recordLeftOutOfSearch == leaving.recordID {
+            // Left out of the latest build or patch only because it was being typed in.
+            refreshSearch(.debounced)
         }
     }
 
@@ -398,6 +564,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             if let existingIndex {
                 records.remove(at: existingIndex)
                 refreshCounts()
+                markChanged(active.recordID)
                 return true
             }
             return false
@@ -418,13 +585,18 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
             trimToCapacity()
         }
         refreshCounts()
+        markChanged(active.recordID)
         return true
     }
 
     private func trimToCapacity() {
         guard records.count > Self.maximumRecords else { return }
         records.sort { $0.updatedAt < $1.updatedAt }
-        records.removeFirst(records.count - Self.maximumRecords)
+        let excess = records.count - Self.maximumRecords
+        for record in records.prefix(excess) {
+            markChanged(record.id)
+        }
+        records.removeFirst(excess)
     }
 
     // MARK: - Import and deletion
@@ -466,11 +638,14 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         recentRecordings = recentRecordings.filter { $0.value.bundleIdentifier != bundleIdentifier }
         let remaining = records.filter { $0.bundleIdentifier != bundleIdentifier }
         guard remaining.count != records.count else { return }
+        for record in records where record.bundleIdentifier == bundleIdentifier {
+            markChanged(record.id)
+        }
         records = remaining
         refreshCounts()
         scheduleSave()
         // At once: the user asked for this app's writing to go, so it should stop appearing too.
-        requestRebuild(.immediate)
+        removeFromSearchNow()
     }
 
     private func refreshCounts() {
@@ -486,10 +661,12 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
         recentRecordings = [:]
         records = []
         refreshCounts()
-        index = nil
-        phrases = nil
-        exampleCache = nil
-        shownExamples = nil
+        base = nil
+        changedSinceBase = []
+        changedSinceRebuildStarted = nil
+        recordLeftOutOfSearch = nil
+        isPatchOwed = false
+        publish(nil)
         // Discards a rebuild in flight and forgets waiting requests; there is nothing to rebuild.
         rebuildGeneration += 1
         rebuildSchedule.cancelPending()
@@ -508,7 +685,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     // MARK: - SuggestionHistoryProviding
 
     func historyExamples(for context: FocusedInputContext, engine: SuggestionEngineKind) -> [String] {
-        guard preferences.isUsingHistory, engine.isOnDevice, let index else { return [] }
+        guard preferences.isUsingHistory, engine.isOnDevice, let index = search?.index else { return [] }
         let stableText = TypingHistoryQuery.stableText(from: context.precedingText)
         // The window title (an email subject, a document name) is the most stable topical signal a
         // field has, so it joins the query even before the first full block of words is typed.
@@ -565,7 +742,7 @@ final class TypingHistoryStore: ObservableObject, SuggestionHistoryProviding {
     }
 
     func phraseContinuation(for request: SuggestionRequest, engine: SuggestionEngineKind) -> String? {
-        guard preferences.isUsingHistory, engine.isOnDevice, let phrases else { return nil }
+        guard preferences.isUsingHistory, engine.isOnDevice, let phrases = search?.phrases else { return nil }
         // Text after the caret on the same line would be pushed along by an inserted phrase; leave
         // those mid-line positions to the model, which sees the trailing text.
         let restOfLine = request.context.trailingText.prefix { !$0.isNewline }
