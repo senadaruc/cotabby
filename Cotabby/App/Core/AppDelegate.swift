@@ -17,6 +17,8 @@ import Logging
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let permissionManager: PermissionManager
     let runtimeModel: RuntimeBootstrapModel
+    /// Keeps the local model loaded exactly while the answering engine needs it.
+    private let localModelDemand: LocalModelDemandObserver
     let modelDownloadManager: ModelDownloadManager
     let focusModel: FocusTrackingModel
     let inputMonitor: InputMonitor
@@ -52,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.environment = environment
         permissionManager = environment.permissionManager
         runtimeModel = environment.runtimeModel
+        localModelDemand = LocalModelDemandObserver(
+            settings: environment.suggestionSettings, runtimeModel: environment.runtimeModel
+        )
         modelDownloadManager = environment.modelDownloadManager
         focusModel = environment.focusModel
         inputMonitor = environment.inputMonitor
@@ -89,26 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // The fallback switches decide whether the local model stays loaded under Apple Intelligence,
-        // so they re-evaluate the runtime just like an engine change does. The engine is the
-        // effective one (the system-load fallback can hold it on Apple Intelligence while memory is
-        // full), and lifting the fallback's load suspension is what starts the local model again.
-        Publishers.CombineLatest4(
-            suggestionSettings.effectiveEnginePublisher,
-            suggestionSettings.$isAppleLanguageFallbackEnabled.removeDuplicates(),
-            suggestionSettings.$keepsFallbackModelLoaded.removeDuplicates(),
-            runtimeModel.$loadSuspensionReason.map { $0 != nil }.removeDuplicates()
-        )
-            .dropFirst()
-            // `@Published` emits before the property changes, and the handler reads the live
-            // properties (the engine, the suspension). Hopping to the next main-queue turn lets the
-            // change land first; it also lets the system-load fallback finish applying a transition
-            // (engine, memory, runtime, all in one turn) before the runtime is started or stopped.
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.startRuntimeIfPreferredEngineRequiresIt()
-            }
-            .store(in: &cancellables)
+        // Starts or stops the local model whenever the answering engine's need for it changes,
+        // including the system-load fallback suspending loads and lifting the suspension.
+        localModelDemand.start()
 
         activationIndicatorController.onClick = { [weak self] iconFrame in
             self?.toggleFieldScopeMenu(anchorRect: iconFrame)
@@ -430,24 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Warm the local runtime only when the user is actually on a local engine path.
     /// This avoids noisy startup failures and wasted work for Apple Intelligence users.
     private func startRuntimeIfPreferredEngineRequiresIt() {
-        // While memory is full the system-load fallback has already unloaded the runtime and
-        // refuses loads; neither starting nor stopping it again here would change anything.
-        guard runtimeModel.loadSuspensionReason == nil else { return }
-        switch suggestionSettings.effectiveEngine {
-        case .llamaOpenSource:
-            runtimeModel.startIfNeeded()
-        case .appleIntelligence
-            where suggestionSettings.isAppleLanguageFallbackEnabled && suggestionSettings.keepsFallbackModelLoaded:
-            // The user chose to keep the fallback model ready, so an unsupported language gets a
-            // suggestion without first waiting several seconds for the model to load.
-            runtimeModel.startIfNeeded()
-        case .appleIntelligence, .openAICompatible, .mlx:
-            // Switching away must release Metal buffers and the mapped GGUF. Otherwise an Ollama
-            // user still pays the duplicate memory cost the external endpoint is meant to avoid.
-            // MLX loads its own copy of the weights in mlx_lm.server, so the llama model must not
-            // stay resident beside it.
-            runtimeModel.stop()
-        }
+        localModelDemand.apply()
     }
 
     /// Model availability can change after downloads or manual file drops. Re-scan first, then
