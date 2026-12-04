@@ -75,10 +75,12 @@ final class SystemLoadFallbackController: ObservableObject {
     init(
         inputs: AnyPublisher<SystemLoadFallbackPolicy.Input, Never>,
         targets: Targets,
-        schedule: @escaping Scheduler = SystemLoadFallbackController.nextMainQueueTurn
+        schedule: Scheduler? = nil
     ) {
         self.targets = targets
-        self.schedule = schedule
+        // Resolved here rather than as the default argument: default arguments are evaluated
+        // outside the main actor, where the main-actor `nextMainQueueTurn` may not be read.
+        self.schedule = schedule ?? Self.nextMainQueueTurn
         inputs
             .sink { [weak self] input in self?.receive(input) }
             .store(in: &cancellables)
