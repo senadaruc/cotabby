@@ -424,8 +424,10 @@ final class LlamaRuntimeManager: ObservableObject {
     /// it is still current: a load that a `stop()` or a newer load overtook finishes anyway (the
     /// native load ignores cancellation), and committing it would report a model ready that the
     /// pending unload is about to free, or clear the newer load's task so the next request starts a
-    /// second load beside it. Such a result is answered as a cancellation and touches no state; the
-    /// unload `stop()` chained after the abandoned load frees whatever it mapped.
+    /// second load beside it. Such a result is answered as a cancellation and touches no state.
+    /// Only a load abandoned through `stop()` is freed for sure: `stop()` chains its unload after
+    /// that load, so whatever it mapped goes. A load overtaken by `selectModel` (the "Model
+    /// changed" path) is not chained into `pendingUnload`, so nothing here frees what it mapped.
     private func awaitPreparedRuntime(
         _ startupTask: Task<PreparedLlamaRuntime, Error>,
         epoch: Int
