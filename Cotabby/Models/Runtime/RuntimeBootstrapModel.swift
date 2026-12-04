@@ -21,6 +21,8 @@ final class RuntimeBootstrapModel: ObservableObject {
     /// Why no local model may load right now (memory is full), or nil. While set the runtime stays
     /// unloaded and `startIfNeeded` does nothing.
     @Published private(set) var loadSuspensionReason: String?
+    /// Whether launch still holds loads for the first memory check (`holdLoadsForLaunch`).
+    private(set) var isHeldForLaunch = false
 
     /// The model the runtime should hold: the override while one is active, else the user's.
     var effectiveModelFilename: String? {
@@ -97,8 +99,16 @@ final class RuntimeBootstrapModel: ObservableObject {
 
     /// Starts runtime preparation exactly once and keeps duplicate launch attempts idempotent.
     /// Idempotent bootstrap ensures only one launch flow is active.
+    /// Holds every local-model load while launch waits for the load monitor's first verdict
+    /// (`LaunchModelLoadHold`): `startIfNeeded` does nothing and a model choice is saved but not
+    /// loaded, as under a suspension. Lifting it loads nothing; launch starts the runtime next.
+    func holdLoadsForLaunch(_ held: Bool) {
+        isHeldForLaunch = held
+        runtimeManager.holdLoadsForLaunch(held)
+    }
+
     func startIfNeeded() {
-        guard runtimeTask == nil, !availableModels.isEmpty, loadSuspensionReason == nil else {
+        guard runtimeTask == nil, !availableModels.isEmpty, loadSuspensionReason == nil, !isHeldForLaunch else {
             return
         }
 
@@ -146,8 +156,9 @@ final class RuntimeBootstrapModel: ObservableObject {
 
         // While the system-load fallback holds the runtime (a smaller model, or nothing loaded),
         // the choice is saved but not loaded: `SystemLoadFallbackController` sees the new selection,
-        // decides again, and the user's model loads once memory allows it.
-        if modelOverrideFilename != nil || loadSuspensionReason != nil {
+        // decides again, and the user's model loads once memory allows it. During the launch hold
+        // it is saved the same way and loads with the launch's own start after the verdict.
+        if modelOverrideFilename != nil || loadSuspensionReason != nil || isHeldForLaunch {
             runtimeManager.configureSelectedModel(filename: effectiveModelFilename)
             return
         }

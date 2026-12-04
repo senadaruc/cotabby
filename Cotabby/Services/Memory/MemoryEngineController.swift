@@ -54,6 +54,8 @@ final class MemoryEngineController: ObservableObject {
     /// Why the engine is held unloaded right now (the Mac's memory is full), or nil. Kept apart from
     /// `isEnabled`, which is the user's saved switch and is never touched by a suspension.
     private var suspensionReason: String?
+    /// Whether launch still holds the engine for the first memory check (`holdForLaunch`).
+    private var isHeldForLaunch = false
 
     /// Opens the store and starts an engine (off the main actor). Injected by tests.
     typealias EngineFactory = @Sendable (
@@ -137,6 +139,13 @@ final class MemoryEngineController: ObservableObject {
     // MARK: - Controls
 
     /// Called once at launch: brings memory up if the user left it on.
+    /// Holds every start of the engine (and so of its embedding model) while launch waits for the
+    /// load monitor's first verdict (`LaunchModelLoadHold`); the switch, Try Again and a finished
+    /// download all wait. Lifting the hold starts nothing: launch calls `startIfEnabled` next.
+    func holdForLaunch(_ held: Bool) {
+        isHeldForLaunch = held
+    }
+
     func startIfEnabled() {
         removeObsoleteFiles()
         if isEnabled { start() } else { state = .disabled }
@@ -231,7 +240,7 @@ final class MemoryEngineController: ObservableObject {
     // MARK: - Starting
 
     private func start() {
-        guard isEnabled else { return }
+        guard isEnabled, !isHeldForLaunch else { return }
         if let suspensionReason {
             // Loading the embedding model now would take memory the Mac does not have.
             state = .paused(suspensionReason)

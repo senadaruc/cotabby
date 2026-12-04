@@ -38,6 +38,11 @@ final class LlamaRuntimeManager: ObservableObject {
     /// fallback, a rewrite, an answer draft) can bring a model back while it is set. A model that is
     /// still loaded keeps serving until the `stop()` that follows the suspension unloads it.
     private(set) var loadSuspensionReason: String?
+    /// Whether launch is still waiting for the load monitor's first verdict (`LaunchModelLoadHold`).
+    /// Kept apart from `loadSuspensionReason`, which the fallback sets and clears from its own
+    /// decisions and would otherwise lift the hold the moment it decided "nothing to change".
+    private(set) var isHeldForLaunch = false
+    static let launchHoldReason = "Waiting for the first memory check before loading the model"
 
     /// Read-only view of the model currently selected for autocomplete generation. Used by
     /// downstream observers (the performance metrics recorder) that want to label a recorded
@@ -101,6 +106,18 @@ final class LlamaRuntimeManager: ObservableObject {
         CotabbyLogger.runtime.info(
             reason == nil ? "Model loads allowed again" : "Model loads suspended",
             metadata: ["stage": "system-load", "reason": .string(reason ?? "")]
+        )
+    }
+
+    /// Holds (or allows) every load while launch waits for the load monitor's verdict. Nothing is
+    /// loaded at that point, so there is nothing to stop; lifting the hold loads nothing either:
+    /// the launch starts the runtime itself once the fallback has applied the verdict.
+    func holdLoadsForLaunch(_ held: Bool) {
+        guard held != isHeldForLaunch else { return }
+        isHeldForLaunch = held
+        CotabbyLogger.runtime.info(
+            held ? "Model loads held until the first memory check" : "Launch model hold lifted",
+            metadata: ["stage": "system-load"]
         )
     }
 
@@ -323,10 +340,11 @@ final class LlamaRuntimeManager: ObservableObject {
         // the stop that follows the suspension is about to unload. This check sits before the
         // in-flight handling on purpose: it never cancels a startup task, so `stop()` still finds
         // that task and chains the unload after it. The state is left as it is (idle after the
-        // stop) rather than failed: nothing is broken, the load is deferred.
-        if let reason = loadSuspensionReason {
+        // stop) rather than failed: nothing is broken, the load is deferred. The launch hold
+        // refuses the same way, for the seconds before the first verdict.
+        if let reason = loadSuspensionReason ?? (isHeldForLaunch ? Self.launchHoldReason : nil) {
             CotabbyLogger.runtime.debug("Refused a model load while loads are suspended", metadata: ["stage": "system-load"])
-            throw LlamaRuntimeError.unavailable(reason)
+            throw LlamaRuntimeError.loadsSuspended(reason)
         }
 
         // Deduplicate concurrent prepare calls for the same selected model, but cancel and

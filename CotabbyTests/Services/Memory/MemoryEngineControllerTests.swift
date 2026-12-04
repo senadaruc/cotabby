@@ -126,6 +126,28 @@ final class MemoryEngineControllerTests: XCTestCase {
         XCTAssertEqual(controller.state, .disabled)
     }
 
+    /// While launch waits for the load monitor's verdict, nothing starts the embedding model, not
+    /// even the user's switch; the launch's own start after the verdict does.
+    func test_aLaunchHoldDefersEveryStartUntilItIsReleased() async throws {
+        let made = EngineLog()
+        let controller = makeController { paths, key, modelURL, conditions in
+            let engine = try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: conditions)
+            made.append(engine)
+            return engine
+        }
+        controller.holdForLaunch(true)
+        controller.setEnabled(true)
+        controller.restart()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(made.count, 0, "no embedding model during the launch hold")
+        XCTAssertNotEqual(controller.state, .running)
+
+        controller.holdForLaunch(false)
+        controller.startIfEnabled()
+        try await waitUntil { controller.state == .running }
+        XCTAssertEqual(made.count, 1)
+    }
+
     private struct TimedOut: Error {}
 
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool,

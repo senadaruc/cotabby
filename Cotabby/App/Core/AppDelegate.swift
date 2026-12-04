@@ -181,19 +181,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyLaunchAtLoginDefaultIfNeeded()
         // The local model (gigabytes) and memory's embedding model load only once the load monitor
         // has a first verdict, so a Mac that is already out of memory at login never maps a model
-        // it would unload seconds later. A healthy Mac answers on the first reading; a tight one
-        // within the few-second launch burst; with tuning off there is nothing to wait for.
+        // it would unload seconds later. A healthy Mac answers on the first reading with rates
+        // (about two seconds); a tight one within the launch hold; with tuning off there is nothing
+        // to wait for. The hold is in place before the suggestion pipeline starts below, so a
+        // keystroke or prewarm in those seconds loads nothing either: it gets no ghost text and
+        // no error, and the model loads with the start after the verdict.
         environment.startSystemLoadMonitoring()
-        Task { [weak self] in
-            await self?.environment.systemLoadMonitor.waitForLaunchVerdict()
-            guard let self else { return }
+        let runtimeModel = environment.runtimeModel
+        let memoryController = environment.memoryController
+        LaunchModelLoadHold(
+            waitForVerdict: { [weak monitor = environment.systemLoadMonitor] in await monitor?.waitForLaunchVerdict() },
             // The fallback decides one main-queue turn after its inputs change; apply the verdict's
-            // decision now, so a full memory has already suspended loads before the start below.
-            self.environment.systemLoadFallbackController.flushPendingInput()
-            self.startRuntimeIfPreferredEngineRequiresIt()
-            // Brings memory up only if the user switched Memory on; a no-op otherwise.
-            self.environment.memoryController.startIfEnabled()
-        }
+            // decision now, so a full memory has already suspended loads before the hold lifts.
+            applyFallbackDecision: { [weak controller = environment.systemLoadFallbackController] in
+                controller?.flushPendingInput()
+            },
+            setLoadsHeld: { [weak runtimeModel, weak memoryController] held in
+                runtimeModel?.holdLoadsForLaunch(held)
+                memoryController?.holdForLaunch(held)
+            },
+            startModels: { [weak self] in
+                self?.startRuntimeIfPreferredEngineRequiresIt()
+                // Brings memory up only if the user switched Memory on; a no-op otherwise.
+                self?.environment.memoryController.startIfEnabled()
+            }
+        ).begin()
         environment.startMLXEngine()
         focusModel.start()
         inputMonitor.start()

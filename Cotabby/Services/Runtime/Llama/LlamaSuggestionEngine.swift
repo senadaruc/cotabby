@@ -235,6 +235,12 @@ final class LlamaSuggestionEngine {
             // than discarding every cancelled request's reusable context here.
             CotabbyLogger.suggestion.debug("Llama generation cancelled (runtime task)", metadata: baseMetadata)
             throw SuggestionClientError.cancelled
+        } catch LlamaRuntimeError.loadsSuspended(let reason) {
+            // No model may load yet (launch is waiting for the first memory check) or now (memory
+            // is full). Nothing failed and the cache holds nothing to reset: report it like a
+            // superseded request, so the pipeline shows no ghost text and keeps no error state.
+            CotabbyLogger.suggestion.debug("Llama generation deferred: \(reason)", metadata: baseMetadata)
+            throw SuggestionClientError.cancelled
         } catch let error as LlamaRuntimeError {
             CotabbyLogger.suggestion.error(
                 "Llama runtime error, resetting cache: \(error.localizedDescription)",

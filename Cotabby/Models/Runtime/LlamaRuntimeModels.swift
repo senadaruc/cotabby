@@ -264,12 +264,16 @@ enum LlamaRuntimeError: LocalizedError {
     /// The core holds no model. Distinct from `unavailable` because the manager reacts to it:
     /// it means the manager's own record of a loaded model is stale, so it reloads next time.
     case modelNotLoaded
+    /// No model may load right now: the Mac's memory is full, or launch is still waiting for the
+    /// load monitor's first verdict. A deferral, not a failure: autocomplete treats it as a
+    /// superseded request (no ghost text, no error state); an explicit action shows the reason.
+    case loadsSuspended(String)
     case cancelled
     case generationFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .unavailable(let message), .generationFailed(let message):
+        case .unavailable(let message), .generationFailed(let message), .loadsSuspended(let message):
             return message
         case .modelNotLoaded:
             return "The llama model is not loaded."

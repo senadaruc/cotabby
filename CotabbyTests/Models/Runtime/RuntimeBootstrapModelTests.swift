@@ -331,7 +331,7 @@ final class RuntimeBootstrapModelTests: XCTestCase {
             do {
                 try await manager.prepare()
                 XCTFail("A suspended runtime must not load")
-            } catch LlamaRuntimeError.unavailable(let message) {
+            } catch LlamaRuntimeError.loadsSuspended(let message) {
                 XCTAssertEqual(message, "Memory is full")
             } catch {
                 XCTFail("Unexpected error \(error)")
