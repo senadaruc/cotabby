@@ -752,9 +752,13 @@ final class CotabbyAppEnvironment {
         self.performanceTuner = performanceTuner
         self.systemLoadMonitor = systemLoadMonitor
         let systemLoadFallbackController = SystemLoadFallbackController(
-            inputs: Self.systemLoadFallbackInputs(
-                monitor: systemLoadMonitor, settings: suggestionSettings, runtimeModel: runtimeModel,
-                availability: foundationModelAvailabilityService
+            inputs: SystemLoadFallbackController.inputs(
+                level: systemLoadMonitor.$level.eraseToAnyPublisher(),
+                mode: suggestionSettings.$performanceTuningMode.eraseToAnyPublisher(),
+                selectedEngine: suggestionSettings.$selectedEngine.eraseToAnyPublisher(),
+                selectedModel: runtimeModel.$selectedModelFilename.eraseToAnyPublisher(),
+                availableModels: runtimeModel.$availableModels.eraseToAnyPublisher(),
+                appleIntelligenceAvailable: foundationModelAvailabilityService.$state.map(\.isAvailable).eraseToAnyPublisher()
             ),
             targets: Self.systemLoadFallbackTargets(
                 settings: suggestionSettings, runtimeModel: runtimeModel, memoryController: memoryController,
@@ -894,33 +898,6 @@ final class CotabbyAppEnvironment {
             .store(in: &cancellables)
     }
 
-    /// The system-load fallback's inputs as one publisher. Each value is taken as `@Published`
-    /// emits it, because the property itself still holds the old value during the emission. Model
-    /// sizes are measured once per model-list change, not per decision or sample.
-    private static func systemLoadFallbackInputs(
-        monitor: SystemLoadMonitor,
-        settings: SuggestionSettingsModel,
-        runtimeModel: RuntimeBootstrapModel,
-        availability: FoundationModelAvailabilityService
-    ) -> AnyPublisher<SystemLoadFallbackPolicy.Input, Never> {
-        let installed = runtimeModel.$availableModels
-            .removeDuplicates()
-            .map { SystemLoadFallbackController.installedModels(from: $0) }
-        return Publishers.CombineLatest4(
-            monitor.$level,
-            settings.$performanceTuningMode,
-            settings.$selectedEngine,
-            Publishers.CombineLatest3(runtimeModel.$selectedModelFilename, installed, availability.$state.map(\.isAvailable))
-        )
-        .map { level, mode, engine, rest in
-            SystemLoadFallbackPolicy.Input(
-                level: level, mode: mode, selectedEngine: engine, selectedModelFilename: rest.0,
-                installedModels: rest.1, isAppleIntelligenceAvailable: rest.2
-            )
-        }
-        .eraseToAnyPublisher()
-    }
-
     /// The fallback's three override entry points, and the tuner as the home of its status line.
     /// Each entry point is effective-only: none writes a saved setting.
     private static func systemLoadFallbackTargets(
@@ -937,7 +914,10 @@ final class CotabbyAppEnvironment {
             setMemorySuspension: { [weak memoryController] reason in
                 if let reason { memoryController?.suspend(reason: reason) } else { memoryController?.resume() }
             },
-            publishStatus: { [weak tuner] status, reason in tuner?.setSystemLoad(status: status, reason: reason) }
+            publishStatus: { [weak tuner] status, reason in tuner?.setSystemLoad(status: status, reason: reason) },
+            isModelLoadable: { [weak runtimeModel] filename in
+                runtimeModel?.availableModels.contains { $0.filename == filename } ?? false
+            }
         )
     }
 

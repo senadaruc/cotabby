@@ -30,6 +30,23 @@ final class SystemLoadFallbackController: ObservableObject {
         var setMemorySuspension: @MainActor (_ reason: String?) -> Void
         /// The Performance pane's status line and the fallback's reason for the tuner.
         var publishStatus: @MainActor (_ statusText: String?, _ reason: String?) -> Void
+        /// Whether the runtime can load `filename` right now (it is in the runtime's own model
+        /// list). A smaller model is chosen only among these, so the runtime never refuses one.
+        var isModelLoadable: @MainActor (_ filename: String) -> Bool = { _ in true }
+    }
+
+    /// Runs the evaluation of buffered inputs at a later point on the main actor.
+    typealias Scheduler = @MainActor (@escaping @MainActor () -> Void) -> Void
+
+    /// The next turn of the main queue. Why the fallback never decides inside an emission: its
+    /// inputs are `@Published` properties (the model selection, the model list), which emit in
+    /// `willSet`, before the property holds the new value, and applying a decision reads those
+    /// objects' live state (the runtime's model list and selection). Deciding one turn later means
+    /// every property already holds what its publisher announced, so the decision and the state it
+    /// is applied to are the same state. Several emissions in one turn collapse into one decision
+    /// on the latest values.
+    static let nextMainQueueTurn: Scheduler = { work in
+        DispatchQueue.main.async { MainActor.assumeIsolated(work) }
     }
 
     /// What is applied right now.
@@ -50,12 +67,67 @@ final class SystemLoadFallbackController: ObservableObject {
     /// model instead. Cleared when memory leaves the full step.
     private var appleRefusedLanguage = false
 
-    init(inputs: AnyPublisher<SystemLoadFallbackPolicy.Input, Never>, targets: Targets) {
+    private let schedule: Scheduler
+    /// The latest input not yet evaluated, and whether an evaluation is already scheduled for it.
+    private var pendingInput: SystemLoadFallbackPolicy.Input?
+    private var isEvaluationScheduled = false
+
+    init(
+        inputs: AnyPublisher<SystemLoadFallbackPolicy.Input, Never>,
+        targets: Targets,
+        schedule: @escaping Scheduler = SystemLoadFallbackController.nextMainQueueTurn
+    ) {
         self.targets = targets
+        self.schedule = schedule
         inputs
-            .removeDuplicates()
-            .sink { [weak self] input in self?.evaluate(input) }
+            .sink { [weak self] input in self?.receive(input) }
             .store(in: &cancellables)
+    }
+
+    /// The fallback's inputs as one publisher. Each value is taken as its publisher emits it.
+    /// Model sizes are measured once per model-list change, not per decision or sample.
+    static func inputs(
+        level: AnyPublisher<SystemLoadLevel, Never>,
+        mode: AnyPublisher<PerformanceTuningMode, Never>,
+        selectedEngine: AnyPublisher<SuggestionEngineKind, Never>,
+        selectedModel: AnyPublisher<String?, Never>,
+        availableModels: AnyPublisher<[RuntimeModelOption], Never>,
+        appleIntelligenceAvailable: AnyPublisher<Bool, Never>
+    ) -> AnyPublisher<SystemLoadFallbackPolicy.Input, Never> {
+        let installed = availableModels
+            .removeDuplicates()
+            .map { installedModels(from: $0) }
+        return Publishers.CombineLatest4(
+            level,
+            mode,
+            selectedEngine,
+            Publishers.CombineLatest3(selectedModel, installed, appleIntelligenceAvailable)
+        )
+        .map { level, mode, engine, rest in
+            SystemLoadFallbackPolicy.Input(
+                level: level, mode: mode, selectedEngine: engine, selectedModelFilename: rest.0,
+                installedModels: rest.1, isAppleIntelligenceAvailable: rest.2
+            )
+        }
+        .eraseToAnyPublisher()
+    }
+
+    private func receive(_ input: SystemLoadFallbackPolicy.Input) {
+        pendingInput = input
+        guard !isEvaluationScheduled else { return }
+        isEvaluationScheduled = true
+        schedule { [weak self] in self?.flushPendingInput() }
+    }
+
+    /// Evaluates the latest buffered input now, if there is one. The scheduled turn calls it; launch
+    /// calls it directly once the load monitor's first verdict is in, so the fallback is applied
+    /// before the runtime would start.
+    func flushPendingInput() {
+        isEvaluationScheduled = false
+        guard let input = pendingInput else { return }
+        pendingInput = nil
+        guard input != lastInput else { return }
+        evaluate(input)
     }
 
     /// The router saw Apple Intelligence refuse a request's language. Only meaningful while this
@@ -75,6 +147,9 @@ final class SystemLoadFallbackController: ObservableObject {
         if input.level < .memorySevere { appleRefusedLanguage = false }
         var effective = input
         effective.isAppleIntelligenceAvailable = input.isAppleIntelligenceAvailable && !appleRefusedLanguage
+        // A smaller model is only ever one the runtime can load now, so the runtime never refuses
+        // an override and the recorded decision is always what is actually running.
+        effective.installedModels = input.installedModels.filter { targets.isModelLoadable($0.filename) }
         let next = SystemLoadFallbackPolicy.decide(effective)
         targets.publishStatus(
             SystemLoadFallbackPolicy.statusText(level: input.level, mode: input.mode, decision: next),

@@ -38,7 +38,10 @@ final class SystemLoadFallbackControllerTests: XCTestCase {
                     self.statuses.append(status)
                     self.reasons.append(reason)
                 }
-            )
+            ),
+            // Evaluated at once, so each send can be checked on the next line. The default (one
+            // main-queue turn later) is pinned by `SystemLoadFallbackRuntimeTests`.
+            schedule: { work in work() }
         )
         Self.retained.append(controller)
     }

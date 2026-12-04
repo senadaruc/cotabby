@@ -196,6 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { [weak self] in
             await self?.environment.systemLoadMonitor.waitForLaunchVerdict()
             guard let self else { return }
+            // The fallback decides one main-queue turn after its inputs change; apply the verdict's
+            // decision now, so a full memory has already suspended loads before the start below.
+            self.environment.systemLoadFallbackController.flushPendingInput()
             self.startRuntimeIfPreferredEngineRequiresIt()
             // Brings memory up only if the user switched Memory on; a no-op otherwise.
             self.environment.memoryController.startIfEnabled()
