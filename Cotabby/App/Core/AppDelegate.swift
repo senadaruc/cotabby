@@ -55,7 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permissionManager = environment.permissionManager
         runtimeModel = environment.runtimeModel
         localModelDemand = LocalModelDemandObserver(
-            settings: environment.suggestionSettings, runtimeModel: environment.runtimeModel
+            settings: environment.suggestionSettings, runtimeModel: environment.runtimeModel,
+            applyPendingFallback: { [weak fallback = environment.systemLoadFallbackController] in
+                fallback?.flushPendingInput()
+            }
         )
         modelDownloadManager = environment.modelDownloadManager
         focusModel = environment.focusModel

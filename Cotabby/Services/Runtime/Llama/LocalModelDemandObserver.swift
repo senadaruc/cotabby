@@ -15,15 +15,23 @@ import Foundation
 ///
 /// Collaborators: `SuggestionSettingsModel` (the effective engine and the two switches) and
 /// `RuntimeBootstrapModel` (start, stop, and the suspension). It never writes either's settings.
+/// `applyPendingFallback` is a narrow hook to `SystemLoadFallbackController.flushPendingInput`,
+/// passed as a closure so this type does not depend on the fallback controller.
 @MainActor
 final class LocalModelDemandObserver {
     private let settings: SuggestionSettingsModel
     private let runtimeModel: RuntimeBootstrapModel
+    private let applyPendingFallback: @MainActor () -> Void
     private var cancellable: AnyCancellable?
 
-    init(settings: SuggestionSettingsModel, runtimeModel: RuntimeBootstrapModel) {
+    init(
+        settings: SuggestionSettingsModel,
+        runtimeModel: RuntimeBootstrapModel,
+        applyPendingFallback: @escaping @MainActor () -> Void = {}
+    ) {
         self.settings = settings
         self.runtimeModel = runtimeModel
+        self.applyPendingFallback = applyPendingFallback
     }
 
     /// Re-evaluates on every later change of the four inputs. Lifting the system-load fallback's
@@ -48,6 +56,12 @@ final class LocalModelDemandObserver {
     /// Starts the runtime when the effective engine needs the local model, and stops it when it
     /// does not.
     func apply() {
+        // The system-load fallback reacts to the same engine change one main-queue turn later, and
+        // Combine does not say whose turn comes first. Settling its pending decision here makes
+        // the order fixed: on a short Mac the smaller model is already chosen (or loads suspended)
+        // before anything starts, so the big model never begins an uninterruptible load only to be
+        // replaced.
+        applyPendingFallback()
         // While memory is full the system-load fallback has already unloaded the runtime and
         // refuses loads; neither starting nor stopping it again here would change anything.
         guard runtimeModel.loadSuspensionReason == nil else { return }

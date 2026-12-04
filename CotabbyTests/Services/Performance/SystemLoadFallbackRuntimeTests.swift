@@ -179,4 +179,81 @@ final class SystemLoadFallbackRuntimeTests: XCTestCase {
         XCTAssertEqual(rig.loader.loads, ["big.gguf", "big.gguf"], "the model is loaded again, not taken from a stale cache")
         XCTAssertEqual(rig.loader.maximumConcurrentLoads, 1)
     }
+
+    // MARK: - Ordering against the local-model observer
+
+    /// Memory is short and the user switches from Apple Intelligence to Open Source. Both the
+    /// fallback and the local-model observer react to the same engine property, in an order
+    /// Combine does not specify; the observer must act on the fallback's up-to-date decision, so
+    /// the big model never starts mapping only to be replaced by the smaller one.
+    func test_switchingToOpenSourceWhileMemoryIsShortLoadsOnlyTheSmallerModel() async throws {
+        try await switchToOpenSourceWhileShort(observerSubscribesFirst: true)
+        try await switchToOpenSourceWhileShort(observerSubscribesFirst: false)
+    }
+
+    private func switchToOpenSourceWhileShort(observerSubscribesFirst: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SystemLoadFallbackOrder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        directories.append(directory)
+        try Data(count: 2_000).write(to: directory.appendingPathComponent("big.gguf"))
+        try Data(count: 1_000).write(to: directory.appendingPathComponent("small.gguf"))
+        let suite = "SystemLoadFallbackOrder-\(UUID().uuidString)"
+        suites.append(suite)
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set("big.gguf", forKey: "cotabbySelectedModelFilename")
+        let settings = SuggestionSettingsModel(configuration: .standard, userDefaults: defaults)
+        settings.selectEngine(.appleIntelligence)
+        let loader = FakeLlamaLoader()
+        let runtimeModel = RuntimeBootstrapModel(runtimeManager: loader.makeManager(directory: directory), userDefaults: defaults)
+
+        // Run in both subscription orders: whichever Combine delivers first, the outcome is the same.
+        var controller: SystemLoadFallbackController?
+        let observer = LocalModelDemandObserver(
+            settings: settings, runtimeModel: runtimeModel,
+            applyPendingFallback: { controller?.flushPendingInput() }
+        )
+        if observerSubscribesFirst { observer.start() }
+        controller = SystemLoadFallbackController(
+            inputs: SystemLoadFallbackController.inputs(
+                level: Just(.memoryShort).eraseToAnyPublisher(),
+                mode: Just(.balanced).eraseToAnyPublisher(),
+                selectedEngine: settings.$selectedEngine.eraseToAnyPublisher(),
+                selectedModel: runtimeModel.$selectedModelFilename.eraseToAnyPublisher(),
+                availableModels: runtimeModel.$availableModels.eraseToAnyPublisher(),
+                appleIntelligenceAvailable: Just(true).eraseToAnyPublisher()
+            ),
+            targets: .init(
+                setEngineOverride: { [weak settings] in settings?.setEngineOverride($0) },
+                applyRuntime: { [weak runtimeModel] model, reason in
+                    runtimeModel?.applySystemLoadOverride(modelFilename: model, suspendReason: reason)
+                },
+                setMemorySuspension: { _ in },
+                publishStatus: { _, _ in },
+                isModelLoadable: { [weak runtimeModel] name in
+                    runtimeModel?.availableModels.contains { $0.filename == name } ?? false
+                }
+            ),
+            // The fallback's own turn comes well after the observer's (and after the runtime task
+            // the observer starts has run): the worst delivery order Combine permits. Only the
+            // observer settling the fallback first keeps the big model from loading.
+            schedule: { work in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated(work) }
+            }
+        )
+        Self.retained.append(settings)
+        Self.retained.append(runtimeModel)
+        Self.retained.append(observer)
+        Self.retained.append(controller!)
+        if !observerSubscribesFirst { observer.start() }
+        await settle()
+
+        settings.selectEngine(.llamaOpenSource)
+        await waitUntil { self.isReady(runtimeModel) }
+        await settle()
+
+        XCTAssertEqual(loader.loads, ["small.gguf"],
+                       "the big model must never start mapping on a short Mac (observer first: \(observerSubscribesFirst))")
+        XCTAssertEqual(runtimeModel.modelOverrideFilename, "small.gguf")
+    }
 }
