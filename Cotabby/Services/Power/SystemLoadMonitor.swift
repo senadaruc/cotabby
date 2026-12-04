@@ -20,10 +20,13 @@ import Logging
 ///
 /// At launch the first two samples come `launchBurstIntervalSeconds` apart, so a healthy Mac gets
 /// its verdict (`waitForLaunchVerdict`) within about two seconds and loads its model. When those
-/// readings show memory being fought over, launch holds the model load and memory's engine and the
-/// monitor keeps reading every `launchHoldIntervalSeconds` until the readings span the tracker's
-/// step-down window: a sustained load then steps the level down before anything loads, and a
-/// login-time spike does not. While the latest reading shows more memory pressure than the level
+/// readings show memory being fought over, or the first sample shows a memory system already
+/// strained (`SystemLoadPolicy.isStrainedAtRest`: a large compressor or mostly used swap, where
+/// compression comes in bursts and one two-second window can read 0 MB/s), launch holds the model
+/// load and memory's engine and the monitor keeps reading every `launchHoldIntervalSeconds`. It
+/// releases loads only once the rates over a whole window of at least the tracker's step-down span
+/// are calm, so a burst between quiet readings is not missed; a sustained load steps the level down
+/// before anything loads, and a login-time spike does not. While the latest reading shows more memory pressure than the level
 /// settled on, the hold continues, so launch does not load a model the next reading would undo.
 /// `launchVerdictMaximumWaitSeconds` bounds the hold.
 @MainActor
@@ -69,11 +72,14 @@ final class SystemLoadMonitor: ObservableObject {
     private var tracker = SystemLoadTracker()
     private var previousSample: SystemLoadSample?
     private var loop: Task<Void, Never>?
-    /// Launch-verdict evidence since sampling started: when the first sample and the first reading
-    /// with rates came, and whether any reading showed memory pressure.
+    /// Launch-verdict evidence since sampling started: when the first sample came, and whether any
+    /// reading showed memory pressure.
     private var firstSampleAt: Date?
-    private var firstRateReadingAt: Date?
     private var sawMemoryPressure = false
+    /// Whether any launch sample showed strain at rest; such a Mac must look calm over a window.
+    private var isStrainedAtLaunch = false
+    /// The samples taken while the verdict is pending, for rates over a window (at most seven).
+    private var launchSamples: [SystemLoadSample] = []
     private var hasVerdict = false
     private var verdictWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -94,8 +100,9 @@ final class SystemLoadMonitor: ObservableObject {
         isActive = active
         if active {
             firstSampleAt = nil
-            firstRateReadingAt = nil
             sawMemoryPressure = false
+            isStrainedAtLaunch = false
+            launchSamples = []
             hasVerdict = false
             loop = Task { [weak self] in await self?.runLoop() }
         } else {
@@ -112,9 +119,10 @@ final class SystemLoadMonitor: ObservableObject {
 
     /// Returns once the monitor has a first verdict on the Mac's load, so launch can decide what to
     /// load with it in hand. Immediate when sampling is off or a verdict exists. Otherwise after the
-    /// first reading with rates when that shows no memory pressure (about two seconds), or, when it
-    /// does, once the readings span the step-down window (the level has then stepped down if the
-    /// pressure was sustained), and never later than `launchVerdictMaximumWaitSeconds`.
+    /// first reading with rates on a Mac with no strain at rest and no memory pressure (about two
+    /// seconds); on a strained or pressured one, once the level has stepped down or the rates over
+    /// a window of at least the step-down span are calm (about 14 s); and never later than
+    /// `launchVerdictMaximumWaitSeconds`, where the window's rates may still step the level down.
     func waitForLaunchVerdict() async {
         guard isActive, !hasVerdict else { return }
         await withCheckedContinuation { continuation in
@@ -140,7 +148,7 @@ final class SystemLoadMonitor: ObservableObject {
                 resolveVerdict()
             }
             if !hasVerdict, attempts >= Self.launchVerdictMaximumReadings {
-                resolveVerdict()
+                releaseLaunchAtBound()
             }
             let interval: TimeInterval
             if attempts < 2 {
@@ -179,38 +187,72 @@ final class SystemLoadMonitor: ObservableObject {
         )
         publish(newLevel, from: previousLevel, classification: classification, measurement: measurement)
 
-        if !hasVerdict, isLaunchVerdictIn(measurement: measurement, classification: classification, at: sample.timestamp) {
-            resolveVerdict()
+        guard !hasVerdict else { return }
+        launchSamples.append(sample)
+        if SystemLoadPolicy.isStrainedAtRest(measurement) { isStrainedAtLaunch = true }
+        switch launchVerdict(measurement: measurement, classification: classification, at: sample.timestamp) {
+        case .hold: break
+        case .release: resolveVerdict()
+        case .bound: releaseLaunchAtBound()
         }
     }
+
+    private enum LaunchVerdict { case hold, release, bound }
 
     /// Whether the readings so far settle what launch may load. A reading without rates says
     /// nothing about now, so it never settles it; busy (CPU) never holds launch, as it unloads
     /// nothing.
-    private func isLaunchVerdictIn(
+    private func launchVerdict(
         measurement: SystemLoadMeasurement,
         classification: SystemLoadPolicy.Classification,
         at time: Date
-    ) -> Bool {
+    ) -> LaunchVerdict {
         let start = firstSampleAt ?? time
         firstSampleAt = start
-        if time.timeIntervalSince(start) >= Self.launchVerdictMaximumWaitSeconds { return true }
-        guard measurement.compressionBytesPerSecond != nil else { return false }
-        let firstRate = firstRateReadingAt ?? time
-        firstRateReadingAt = firstRate
-        if classification.level >= .memoryShort { sawMemoryPressure = true }
-        // A healthy first look releases at once.
-        guard sawMemoryPressure else { return true }
-        // Mixed readings (short, busy, short) can settle the tracker on the lightest of them while
-        // the latest says memory is short: releasing then would load the user's full model only
-        // for the next steady readings to step it down and swap it out. So launch also waits while
-        // the latest reading is a memory level heavier than the settled one; the readings either
-        // step the level down to it or calm, and the maximum wait still bounds the hold.
-        if classification.level >= .memoryShort, classification.level > tracker.level { return false }
-        // A committed step down is a verdict; and once the readings span the step-down window, a
-        // pressure that did not step the level down was a spike.
-        return tracker.level > .normal
-            || time.timeIntervalSince(firstRate) >= SystemLoadTracker.minimumStepDownSpanSeconds
+        if time.timeIntervalSince(start) >= Self.launchVerdictMaximumWaitSeconds { return .bound }
+        guard measurement.compressionBytesPerSecond != nil else { return .hold }
+        let isPressure = classification.level >= .memoryShort
+        if isPressure { sawMemoryPressure = true }
+        // A committed step down is a verdict, unless the latest reading is a memory level heavier
+        // than it: mixed readings (short, busy, short) can settle the tracker on the lightest of
+        // them, and releasing then would load the user's full model only for the next readings to
+        // step it down and swap it out.
+        if tracker.level > .normal {
+            return isPressure && classification.level > tracker.level ? .hold : .release
+        }
+        guard !isPressure else { return .hold }
+        // A healthy Mac (no strain at rest, no pressure seen) is released by its first look.
+        guard isStrainedAtLaunch || sawMemoryPressure else { return .release }
+        // Otherwise the latest quiet reading is not enough: the rates over the last window of at
+        // least the step-down span must be calm too, so a burst between quiet readings counts. A
+        // login spike that ended releases once the window has moved past it.
+        guard let window = launchWindowClassification() else { return .hold }
+        return window.level < .memoryShort ? .release : .hold
+    }
+
+    /// The classification of the rates from the newest launch sample at least the step-down span
+    /// old to the latest one: one window, so quiet readings between bursts do not hide them. Nil
+    /// until the samples span that long.
+    private func launchWindowClassification() -> SystemLoadPolicy.Classification? {
+        guard let latest = launchSamples.last,
+              let anchor = launchSamples.last(where: {
+                  latest.timestamp.timeIntervalSince($0.timestamp) >= SystemLoadTracker.minimumStepDownSpanSeconds
+              }) else { return nil }
+        let window = SystemLoadMeasurement(current: latest, previous: anchor)
+        guard window.compressionBytesPerSecond != nil else { return nil }
+        return SystemLoadPolicy.classify(window)
+    }
+
+    /// Ends the launch hold at its bound. It never waits longer, but it does not release on the
+    /// lightest reading either: when the rates over the last window show memory pressure, the
+    /// level steps down to it first, so what launch loads is the fallback, not the full model.
+    private func releaseLaunchAtBound() {
+        if let window = launchWindowClassification(), window.level >= .memoryShort, let latest = launchSamples.last {
+            let previousLevel = tracker.level
+            let newLevel = tracker.stepDown(to: window.level, at: latest.timestamp)
+            publish(newLevel, from: previousLevel, classification: window, measurement: lastMeasurement)
+        }
+        resolveVerdict()
     }
 
     private func publish(
@@ -231,6 +273,7 @@ final class SystemLoadMonitor: ObservableObject {
 
     private func resolveVerdict() {
         hasVerdict = true
+        launchSamples = []
         let waiters = verdictWaiters
         verdictWaiters = []
         for waiter in waiters { waiter.resume() }

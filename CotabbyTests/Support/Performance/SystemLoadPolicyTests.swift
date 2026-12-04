@@ -307,6 +307,40 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(next, .memoryShort)
     }
 
+    /// At the steady cadence, one quiet reading inside sustained pressure (s963, 21:21:35) starts
+    /// no recovery that the next heavy reading does not cancel: recovery needs 300 s of lighter
+    /// readings in a row, and the room waiver its own unbroken run of normal ones.
+    func test_aQuietReadingInsideSustainedPressureDoesNotWeakenTheLevel() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        let alternating = (0..<80).map { $0.isMultiple(of: 2) ? SystemLoadLevel.normal : .memorySevere }
+        XCTAssertEqual(feedWithoutRoom(&tracker, alternating, from: 30), .memorySevere)
+        XCTAssertEqual(feed(&tracker, alternating, from: 1_230), .memorySevere)
+    }
+
+    /// Launch's bound decides on the whole window it looked at: it may move the level down to what
+    /// that window measured, never up.
+    func test_aLaunchStepOnlyEverMovesTheLevelDown() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(tracker.stepDown(to: .memorySevere, at: start), .memorySevere)
+        XCTAssertEqual(tracker.stepDown(to: .busy, at: start.addingTimeInterval(1)), .memorySevere)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(15)), .memorySevere)
+    }
+
+    func test_strainAtRestIsALargeCompressorOrMostlyUsedSwap() {
+        func strained(compressor: Double, swap: Double?) -> Bool {
+            SystemLoadPolicy.isStrainedAtRest(SystemLoadMeasurement(
+                availableBytes: 16 << 30, compressorShare: compressor, compressionBytesPerSecond: 0,
+                swapoutBytesPerSecond: 0, cpuIdleShare: 0.9, swapUsedShare: swap
+            ))
+        }
+        XCTAssertTrue(strained(compressor: 0.38, swap: 0.97), "s963")
+        XCTAssertTrue(strained(compressor: 0.20, swap: nil))
+        XCTAssertTrue(strained(compressor: 0.05, swap: 0.5))
+        XCTAssertFalse(strained(compressor: 0.05, swap: 0.2))
+        XCTAssertFalse(strained(compressor: 0.01, swap: nil), "a healthy Mac keeps the two-second release")
+    }
+
     func test_resetReturnsToNormal() {
         var tracker = SystemLoadTracker()
         _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)

@@ -147,7 +147,7 @@ final class SystemLoadMonitorTests: XCTestCase {
         monitor.setActive(true)
         await monitor.waitForLaunchVerdict()
         XCTAssertEqual(monitor.level, .normal, "six seconds of compression at login is not a thrashing Mac")
-        XCTAssertEqual(reader.callCount, 4, "held until the rate readings span 12 s (2 to 14 s)")
+        XCTAssertEqual(reader.callCount, 5, "held until the last 12 s are calm (8 to 20 s)")
         monitor.setActive(false)
     }
 
@@ -172,6 +172,47 @@ final class SystemLoadMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.lastClassification?.level, .memoryShort)
         XCTAssertEqual(monitor.level, .memoryShort, "launch loads the model the readings support, once")
         monitor.setActive(false)
+    }
+
+    /// Session s963: a Mac whose compressor and swap were already full read 0 MB/s over its first
+    /// two-second window and got its 6.2 GB model, then compressed at 100 to 200 MB/s and lost it
+    /// 30 s later. A strained Mac now has to look calm over 12 s, so the quiet window releases
+    /// nothing; the bursts, one quiet window among them, end the hold on a memory step.
+    func test_aStrainedMacWithBurstyCompressionIsNotReleasedByOneQuietWindow() async {
+        let reader = ScriptedReader(SystemLoadFixtures.burstyStrainedLaunch())
+        let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
+        monitor.setActive(true)
+        await monitor.waitForLaunchVerdict()
+        XCTAssertEqual(monitor.level, .memorySevere, "launch is released on the fallback, never on the full model")
+        XCTAssertEqual(reader.callCount, 6, "held to the 26 s reading, the bound")
+        monitor.setActive(false)
+    }
+
+    /// A strained Mac that is genuinely calm (large compressor and full swap from earlier, nothing
+    /// compressing now) is released with loads allowed once 12 s of readings say so.
+    func test_aStrainedButCalmMacIsReleasedOnceTwelveSecondsAreCalm() async {
+        let reader = ScriptedReader(SystemLoadFixtures.calmStrainedLaunch())
+        let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
+        monitor.setActive(true)
+        await monitor.waitForLaunchVerdict()
+        XCTAssertEqual(monitor.level, .normal)
+        XCTAssertEqual(reader.callCount, 4, "readings at 0, 2, 8 and 14 s: 2 to 14 s is calm")
+        monitor.setActive(false)
+    }
+
+    /// Cotabby's own model load compresses for a few seconds. On a healthy Mac (a small
+    /// compressor) compression alone can only read busy, so even a burst over two readings in a row
+    /// never reaches a memory step.
+    func test_aHealthyMacsOwnLoadBurstNeverReachesAMemoryStep() {
+        let monitor = keep(SystemLoadMonitor(read: { nil }))
+        let series = SystemLoadFixtures.chain(from: SystemLoadFixtures.healthyMac().previous, [
+            .init(seconds: 15, mebibytesPerSecond: 0.1, idleShare: 0.9),
+            .init(seconds: 15, mebibytesPerSecond: 200, idleShare: 0.5),
+            .init(seconds: 15, mebibytesPerSecond: 200, idleShare: 0.5),
+            .init(seconds: 15, mebibytesPerSecond: 0.1, idleShare: 0.9)
+        ])
+        series.forEach(monitor.ingest)
+        XCTAssertLessThan(monitor.level, .memoryShort)
     }
 
     func test_theLaunchHoldIsBoundedEvenWhenTheClockDoesNotAdvance() async {

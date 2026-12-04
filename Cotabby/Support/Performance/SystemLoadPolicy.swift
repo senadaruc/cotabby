@@ -103,6 +103,19 @@ nonisolated enum SystemLoadPolicy {
         return Classification(level: .normal, reason: facts)
     }
 
+    /// Swap this full counts as strain at rest (with `isStrainedAtRest`).
+    static let strainedSwapUsedShare = 0.5
+
+    /// Launch only: whether the memory system already carries strain from earlier work, a
+    /// compressor at the memory-short share or swap mostly used. These are static facts, history
+    /// rather than pressure now, so they never step the level down; they only make launch look at
+    /// the rates for longer before it allows a model load (`SystemLoadMonitor`). Such a Mac can
+    /// read 0 MB/s over a two-second window between bursts of 100 to 200 MB/s (session s963).
+    static func isStrainedAtRest(_ measurement: SystemLoadMeasurement) -> Bool {
+        measurement.compressorShare >= shortCompressorShare
+            || (measurement.swapUsedShare ?? 0) >= strainedSwapUsedShare
+    }
+
     private static func describe(_ measurement: SystemLoadMeasurement) -> String {
         var parts = [
             "\(megabytes(Double(measurement.availableBytes))) available",
@@ -295,6 +308,17 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         guard level >= .memoryShort, !room.covers(calmCeiling) else { return true }
         guard let normalSince else { return false }
         return time.timeIntervalSince(normalSince) >= Self.maximumRoomHoldSeconds
+    }
+
+    /// Moves the level down to `target` when that is heavier, never up. Used once, by the launch
+    /// hold's bound: when the hold ends, the rates over its last `minimumStepDownSpanSeconds` or
+    /// more decide, even if single readings in between were quiet. That is the same span a normal
+    /// step down needs, measured as one window instead of reading by reading.
+    @discardableResult
+    mutating func stepDown(to target: SystemLoadLevel, at time: Date) -> SystemLoadLevel {
+        if levelSince == nil { levelSince = time }
+        if target > level { move(to: target, at: time) }
+        return level
     }
 
     /// Forgets everything: used when sampling stops (tuning turned off), so the next start does not

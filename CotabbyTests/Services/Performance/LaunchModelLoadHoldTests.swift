@@ -109,7 +109,38 @@ final class LaunchModelLoadHoldTests: XCTestCase {
 
     func test_aSevereVerdictMeansTheModelWasNeverLoaded() async throws {
         let rig = try makeRig()
-        let samples = Locked(SystemLoadFixtures.overloadedSamples(at: [0, 2, 8, 14, 20, 26]))
+        let monitor = try await launch(rig, readings: SystemLoadFixtures.overloadedSamples(at: [0, 2, 8, 14, 20, 26]))
+        XCTAssertEqual(monitor.level, .memorySevere)
+        XCTAssertNotNil(rig.runtimeModel.loadSuspensionReason)
+        XCTAssertEqual(rig.loader.loads, [], "a Mac out of memory at launch never maps the model")
+        monitor.setActive(false)
+    }
+
+    /// Session s963 replayed: the first two-second window read 0 MB/s on a Mac whose compressor and
+    /// swap were full, and the 6.2 GB model loaded into it. Now nothing loads before the verdict,
+    /// and the verdict is the memory step.
+    func test_aStrainedMacWithBurstyCompressionNeverLoadsTheModel() async throws {
+        let rig = try makeRig()
+        let monitor = try await launch(rig, readings: SystemLoadFixtures.burstyStrainedLaunch())
+        XCTAssertEqual(monitor.level, .memorySevere)
+        XCTAssertEqual(rig.loader.loads, [], "no load into a Mac compressing at 100 to 200 MB/s")
+        monitor.setActive(false)
+    }
+
+    /// A strained but calm Mac gets its model once the longer window is calm.
+    func test_aStrainedButCalmMacLoadsTheModelOnceAtTheEndOfTheWindow() async throws {
+        let rig = try makeRig()
+        let monitor = try await launch(rig, readings: SystemLoadFixtures.calmStrainedLaunch())
+        XCTAssertEqual(monitor.level, .normal)
+        await waitUntil { if case .ready = rig.runtimeModel.state { return true } else { return false } }
+        XCTAssertEqual(rig.loader.loads, ["model.gguf"])
+        monitor.setActive(false)
+    }
+
+    /// Runs a launch against a real monitor reading `readings` and a real fallback, typing during
+    /// the hold, and returns the monitor once the launch has started the models.
+    private func launch(_ rig: Rig, readings: [SystemLoadSample]) async throws -> SystemLoadMonitor {
+        let samples = Locked(readings)
         // The hold readings come a tenth of a second apart, so the keystrokes below land while the
         // verdict is still pending.
         let monitor = SystemLoadMonitor(read: { samples.next() }, sleep: { seconds in
@@ -143,11 +174,7 @@ final class LaunchModelLoadHoldTests: XCTestCase {
         await typeDuringTheHold(rig)
         await launch.value
         try? await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(monitor.level, .memorySevere)
-        XCTAssertNotNil(rig.runtimeModel.loadSuspensionReason)
-        XCTAssertEqual(rig.loader.loads, [], "a Mac out of memory at launch never maps the model")
-        monitor.setActive(false)
+        return monitor
     }
 
     private final class Locked: @unchecked Sendable {

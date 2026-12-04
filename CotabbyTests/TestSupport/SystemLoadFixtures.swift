@@ -123,6 +123,61 @@ enum SystemLoadFixtures {
         }
     }
 
+    /// One stretch of a chained series: `seconds` long, at `mebibytesPerSecond` compressed and
+    /// `idleShare` CPU idle.
+    struct Stretch {
+        var seconds: TimeInterval
+        var mebibytesPerSecond: Double
+        var idleShare: Double
+    }
+
+    /// Samples taken one after another from `base`, each stretch measured against the one before.
+    static func chain(from base: SystemLoadSample, _ stretches: [Stretch]) -> [SystemLoadSample] {
+        var series = [base]
+        for stretch in stretches {
+            series += samples(
+                from: series.last!, at: [stretch.seconds],
+                compressionsPerSecond: stretch.mebibytesPerSecond * Double(mib) / Double(pageSize),
+                idleShare: stretch.idleShare
+            )
+        }
+        return series
+    }
+
+    /// The first sample of the overloaded Mac at the launch that loaded a 6.2 GB model into it
+    /// (session s963): 38% of RAM in the compressor, 97% of swap used, about 16 GB available. At
+    /// rest those are only history, so they never step the level down by themselves.
+    static func strainedMacAtLaunch(at start: Date = defaultStart) -> SystemLoadSample {
+        var sample = overloadedMac(at: start).previous
+        sample.freeBytes = 15 * gib
+        sample.compressorOccupiedBytes = UInt64(Double(physical128GiB) * 0.38)
+        sample.swapUsedBytes = UInt64(Double(46 * gib) * 0.97)
+        return sample
+    }
+
+    /// The s963 launch as the hold samples it (0, 2, 8, 14, 20 and 26 s): the first two-second
+    /// window reads 0 MB/s, then background compression runs at 100 to 200 MB/s with one quiet
+    /// window between bursts. CPU about 20% idle throughout.
+    static func burstyStrainedLaunch(at start: Date = defaultStart) -> [SystemLoadSample] {
+        chain(from: strainedMacAtLaunch(at: start), [
+            Stretch(seconds: 2, mebibytesPerSecond: 0, idleShare: 0.21),
+            Stretch(seconds: 6, mebibytesPerSecond: 199, idleShare: 0.12),
+            Stretch(seconds: 6, mebibytesPerSecond: 96, idleShare: 0.15),
+            Stretch(seconds: 6, mebibytesPerSecond: 0, idleShare: 0.2),
+            Stretch(seconds: 6, mebibytesPerSecond: 158, idleShare: 0.12)
+        ])
+    }
+
+    /// The same strained Mac when nothing is compressing: a large, quiet compressor and full swap
+    /// left over from earlier, sampled as the launch hold does (0, 2, 8 and 14 s).
+    static func calmStrainedLaunch(at start: Date = defaultStart) -> [SystemLoadSample] {
+        chain(from: strainedMacAtLaunch(at: start), [
+            Stretch(seconds: 2, mebibytesPerSecond: 0, idleShare: 0.9),
+            Stretch(seconds: 6, mebibytesPerSecond: 0, idleShare: 0.9),
+            Stretch(seconds: 6, mebibytesPerSecond: 0.2, idleShare: 0.9)
+        ])
+    }
+
     static func measurement(_ pair: SamplePair) -> SystemLoadMeasurement {
         SystemLoadMeasurement(current: pair.current, previous: pair.previous)
     }
