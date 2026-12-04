@@ -19,8 +19,11 @@ enum SystemLoadFixtures {
     static let interval: TimeInterval = 15
     /// 18 cores at 100 scheduler ticks per second.
     static let ticksPerSecond: UInt32 = 18 * 100
+    static let defaultStart = Date(timeIntervalSince1970: 1_000_000)
 
-    static func overloadedMac(at start: Date = Date(timeIntervalSince1970: 1_000_000)) -> (previous: SystemLoadSample, current: SystemLoadSample) {
+    typealias SamplePair = (previous: SystemLoadSample, current: SystemLoadSample)
+
+    static func overloadedMac(at start: Date = defaultStart) -> SamplePair {
         let previous = SystemLoadSample(
             timestamp: start,
             physicalMemoryBytes: physical128GiB,
@@ -49,7 +52,7 @@ enum SystemLoadFixtures {
 
     /// A plugged-in 128 GB Mac doing ordinary work: most memory free or cache, a small compressor,
     /// a trickle of compression, CPU mostly idle, no swap.
-    static func healthyMac(at start: Date = Date(timeIntervalSince1970: 1_000_000)) -> (previous: SystemLoadSample, current: SystemLoadSample) {
+    static func healthyMac(at start: Date = defaultStart) -> SamplePair {
         let previous = SystemLoadSample(
             timestamp: start,
             physicalMemoryBytes: physical128GiB,
@@ -80,7 +83,7 @@ enum SystemLoadFixtures {
     /// stopped growing: no compression, no swapping, CPU 92% idle. The pages it holds are history
     /// (the compressor only shrinks as they are touched again), and nothing is being fought over
     /// now, so it must classify normal. Common on a Mac after a heavy session has ended.
-    static func quietLargeCompressorMac(at start: Date = Date(timeIntervalSince1970: 1_000_000)) -> (previous: SystemLoadSample, current: SystemLoadSample) {
+    static func quietLargeCompressorMac(at start: Date = defaultStart) -> SamplePair {
         var (previous, current) = overloadedMac(at: start)
         current.cumulativeCompressions = previous.cumulativeCompressions
         let ticks = ticksPerSecond * UInt32(interval)
@@ -93,12 +96,12 @@ enum SystemLoadFixtures {
 
     /// The overloaded Mac sampled at `offsets` seconds after `start`, at its measured rates
     /// (2,700 pages compressed a second, CPU 16% idle) whatever the spacing of the samples.
-    static func overloadedSamples(at offsets: [TimeInterval], start: Date = Date(timeIntervalSince1970: 1_000_000)) -> [SystemLoadSample] {
+    static func overloadedSamples(at offsets: [TimeInterval], start: Date = defaultStart) -> [SystemLoadSample] {
         samples(from: overloadedMac(at: start).previous, at: offsets, compressionsPerSecond: 2_700, idleShare: 0.16)
     }
 
     /// The healthy Mac sampled at `offsets` seconds after `start`, at its rates.
-    static func healthySamples(at offsets: [TimeInterval], start: Date = Date(timeIntervalSince1970: 1_000_000)) -> [SystemLoadSample] {
+    static func healthySamples(at offsets: [TimeInterval], start: Date = defaultStart) -> [SystemLoadSample] {
         samples(from: healthyMac(at: start).previous, at: offsets, compressionsPerSecond: 10, idleShare: 0.92)
     }
 
@@ -120,7 +123,7 @@ enum SystemLoadFixtures {
         }
     }
 
-    static func measurement(_ pair: (previous: SystemLoadSample, current: SystemLoadSample)) -> SystemLoadMeasurement {
+    static func measurement(_ pair: SamplePair) -> SystemLoadMeasurement {
         SystemLoadMeasurement(current: pair.current, previous: pair.previous)
     }
 }

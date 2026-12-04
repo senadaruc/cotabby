@@ -84,9 +84,10 @@ final class SystemLoadFallbackController: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// The fallback's inputs as one publisher. Each value is taken as its publisher emits it.
-    /// Model sizes are measured once per model-list change, not per decision or sample.
-    static func inputs(
+    /// The fallback's inputs as one publisher (six independent sources, hence six parameters).
+    /// Each value is taken as its publisher emits it. Model sizes are measured once per model-list
+    /// change, not per decision or sample.
+    static func inputs( // swiftlint:disable:this function_parameter_count
         level: AnyPublisher<SystemLoadLevel, Never>,
         mode: AnyPublisher<PerformanceTuningMode, Never>,
         selectedEngine: AnyPublisher<SuggestionEngineKind, Never>,

@@ -132,7 +132,9 @@ final class SystemLoadPolicyTests: XCTestCase {
 
     // MARK: - Hysteresis
 
-    private func feed(_ tracker: inout SystemLoadTracker, _ levels: [SystemLoadLevel], from offset: TimeInterval, every step: TimeInterval = 15) -> SystemLoadLevel {
+    private func feed(
+        _ tracker: inout SystemLoadTracker, _ levels: [SystemLoadLevel], from offset: TimeInterval, every step: TimeInterval = 15
+    ) -> SystemLoadLevel {
         var result = tracker.level
         for (index, level) in levels.enumerated() {
             result = tracker.record(level, at: start.addingTimeInterval(offset + Double(index) * step))
