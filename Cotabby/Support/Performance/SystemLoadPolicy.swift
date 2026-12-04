@@ -15,13 +15,15 @@ import Foundation
 /// Which signals, and why:
 /// - The compression and swap-out RATES say memory is being fought over now. They are the main
 ///   evidence for the memory steps.
-/// - The compressor's share of RAM says how much room is left to fight with. A big compressor that
-///   has stopped growing is history (it shrinks only as pages are touched again), so on its own it
-///   only counts as busy.
+/// - The compressor's share of RAM says how much room is left to fight with, so it sharpens the rate
+///   thresholds. A big compressor that has stopped growing is history (it shrinks only as pages are
+///   touched again), so on its own it is no load at all.
+/// - Every level above normal therefore needs an active signal: a rate, or a saturated CPU. Static
+///   facts (a big compressor, little free memory) never step the level down; a Mac that merely
+///   has little free memory is not slowed by Cotabby holding a model it already holds.
 /// - Available memory (free, speculative, purgeable, half the file cache) against what the selected
-///   model still needs to load says whether loading it now would push the Mac into compressing. It
-///   gates stepping back up to a bigger model, so a model is not reloaded into a Mac that cannot
-///   hold it.
+///   model still needs to load is only a brake on recovery (`SystemLoadTracker`): a model is not
+///   reloaded into a Mac that cannot hold it, for at most `maximumRoomHoldSeconds`.
 /// - Swap USED is deliberately not a signal: after days of uptime it records the past.
 /// - CPU idle share says the cores are saturated. CPU only ever makes the Mac busy: a slower
 ///   suggestion is the cost, and swapping models would not give the cores back.
@@ -50,8 +52,7 @@ nonisolated enum SystemLoadPolicy {
 
     // MARK: Memory short
 
-    /// The compressor share above which steady compression, or a model that does not fit in what is
-    /// available, makes memory short.
+    /// The compressor share above which steady compression makes memory short.
     static let shortCompressorShare = 0.20
     /// Steady compression rate that, with that compressor, makes memory short (about 500 pages/s).
     static let shortCompressionBytesPerSecond = 8 * mebibyte
@@ -60,23 +61,20 @@ nonisolated enum SystemLoadPolicy {
 
     // MARK: Busy
 
-    /// A quarter of RAM compressed: memory is getting tight even if nothing is moving right now.
-    static let busyCompressorShare = 0.25
     /// Compression at this rate (about 128 pages/s) is the start of memory pressure.
     static let busyCompressionBytesPerSecond = 2 * mebibyte
-    /// Less than this available means the next allocation anywhere will compress something.
-    static let busyAvailableBytes: UInt64 = 1 << 30
+    /// Swapping out at this rate (about 64 pages/s) is the start of memory pressure.
+    static let busySwapoutBytesPerSecond = 1 * mebibyte
     /// Below this idle share across all cores the CPU is saturated (80% or more in use).
     static let busyCPUIdleShare = 0.20
 
-    /// Classifies one measurement. `modelNeedBytes` is what the user's selected local model still
-    /// needs to load on top of what Cotabby already holds (zero when it is loaded, or when no local
-    /// model is in use); it is what makes a tight Mac "short" rather than merely busy.
-    static func classify(_ measurement: SystemLoadMeasurement, modelNeedBytes: UInt64) -> Classification {
+    /// Classifies one measurement. Only active signals (rates, CPU saturation) raise the level; a
+    /// measurement without rates (the first after sampling starts) is normal: it is no evidence of
+    /// anything happening now.
+    static func classify(_ measurement: SystemLoadMeasurement) -> Classification {
         let compressor = measurement.compressorShare
         let compression = measurement.compressionBytesPerSecond ?? 0
         let swapout = measurement.swapoutBytesPerSecond ?? 0
-        let available = measurement.availableBytes
         let facts = describe(measurement)
 
         if swapout >= severeSwapoutBytesPerSecond {
@@ -92,24 +90,15 @@ nonisolated enum SystemLoadPolicy {
         if compressor >= shortCompressorShare, compression >= shortCompressionBytesPerSecond {
             return Classification(level: .memoryShort, reason: "compressing \(megabytes(compression))/s; \(facts)")
         }
-        if compressor >= shortCompressorShare, modelNeedBytes > 0, available < modelNeedBytes {
-            return Classification(
-                level: .memoryShort,
-                reason: "the model needs \(megabytes(Double(modelNeedBytes))) more; \(facts)"
-            )
-        }
 
         if let idle = measurement.cpuIdleShare, idle < busyCPUIdleShare {
             return Classification(level: .busy, reason: "CPU \(percent(1 - idle)) in use; \(facts)")
         }
-        if compressor >= busyCompressorShare {
-            return Classification(level: .busy, reason: "large compressor; \(facts)")
-        }
         if compression >= busyCompressionBytesPerSecond {
             return Classification(level: .busy, reason: "compressing \(megabytes(compression))/s; \(facts)")
         }
-        if available < busyAvailableBytes {
-            return Classification(level: .busy, reason: "little memory available; \(facts)")
+        if swapout >= busySwapoutBytesPerSecond {
+            return Classification(level: .busy, reason: "swapping out \(megabytes(swapout))/s; \(facts)")
         }
         return Classification(level: .normal, reason: facts)
     }
@@ -136,14 +125,23 @@ nonisolated enum SystemLoadPolicy {
 
 /// Turns a stream of classified readings into the level Cotabby acts on, with hysteresis.
 ///
-/// Stepping down (to a heavier load) is prompt but never on one reading: the level follows the
-/// lighter of the last `stepDownReadings` readings, so one spike (a build's link step, a VM's boot)
-/// changes nothing, while two readings in a row (15-30 s) do.
+/// Stepping down (to a heavier load) is prompt but never on one reading, nor on a few seconds of
+/// readings: it needs `stepDownReadings` readings in a row heavier than the current level that
+/// together span at least `minimumStepDownSpanSeconds`, and goes to the lightest of the readings in
+/// the last such span. At the steady 15 s cadence that is two readings in a row; the readings two
+/// seconds apart at launch cannot step down by themselves, so a few seconds of compression at
+/// login is not taken for a thrashing Mac.
 ///
 /// Stepping back up waits until every reading for `recoveryWindowSeconds` has been lighter than the
 /// current level, then moves to the heaviest level seen in that window. Each step up can reload a
 /// model, which on a loaded Mac is itself expensive, so recovery is slow on purpose; a heavier
 /// reading in the window restarts it.
+///
+/// Recovery out of a memory step is also braked by room for the model (`roomForModel`, whether what
+/// is available covers what the user's model still needs): no reload into a Mac that cannot hold
+/// it. The brake is bounded: after `maximumRoomHoldSeconds` of readings that were all normal (no
+/// active pressure at all), recovery goes ahead anyway, so a Mac that simply has little free memory
+/// is not held on the fallback forever. Room never steps the level down.
 ///
 /// A gap longer than `maximumReadingGapSeconds` (the Mac slept, sampling was off) forgets the
 /// unconfirmed evidence on both sides: readings across a sleep are not consecutive. The level itself
@@ -151,17 +149,27 @@ nonisolated enum SystemLoadPolicy {
 ///
 /// A value type owned by `SystemLoadMonitor`, mutated only on the main actor.
 nonisolated struct SystemLoadTracker: Equatable, Sendable {
-    /// Consecutive readings at or above a heavier level needed to step down to it.
+    /// Readings in a row heavier than the level needed to step down.
     static let stepDownReadings = 2
+    /// How long those readings must span: one steady sampling interval.
+    static let minimumStepDownSpanSeconds: TimeInterval = 15
     /// How long every reading must stay lighter before the level steps up.
     static let recoveryWindowSeconds: TimeInterval = 300
+    /// The longest recovery from a memory step waits for room for the model, once nothing presses.
+    static let maximumRoomHoldSeconds: TimeInterval = 900
     /// A longer silence between readings breaks the evidence.
     static let maximumReadingGapSeconds: TimeInterval = 90
+
+    private struct Reading: Equatable, Sendable {
+        var level: SystemLoadLevel
+        var time: Date
+    }
 
     private(set) var level: SystemLoadLevel = .normal
     /// When `level` was entered (the first reading for the initial level).
     private(set) var levelSince: Date?
-    private var recentReadings: [SystemLoadLevel] = []
+    /// The current run of readings heavier than `level`, oldest first.
+    private var heavierRun: [Reading] = []
     private var lastReadingAt: Date?
     /// When the current run of readings lighter than `level` began; nil when the last reading was
     /// not lighter.
@@ -171,33 +179,34 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
 
     init() {}
 
-    /// Folds in one reading and returns the level to act on.
+    /// Folds in one reading and returns the level to act on. `roomForModel` says whether the memory
+    /// available covers what the user's model still needs; it only brakes recovery.
     @discardableResult
-    mutating func record(_ reading: SystemLoadLevel, at time: Date) -> SystemLoadLevel {
+    mutating func record(_ reading: SystemLoadLevel, at time: Date, roomForModel: Bool = true) -> SystemLoadLevel {
         if let last = lastReadingAt,
            time < last || time.timeIntervalSince(last) > Self.maximumReadingGapSeconds {
-            recentReadings.removeAll()
+            heavierRun.removeAll()
             calmSince = nil
             calmCeiling = .normal
         }
         lastReadingAt = time
         if levelSince == nil { levelSince = time }
 
-        recentReadings.append(reading)
-        if recentReadings.count > Self.stepDownReadings {
-            recentReadings.removeFirst(recentReadings.count - Self.stepDownReadings)
-        }
-
-        if recentReadings.count == Self.stepDownReadings,
-           let sustained = recentReadings.min(), sustained > level {
-            move(to: sustained, at: time)
-            return level
+        if reading > level {
+            heavierRun.append(Reading(level: reading, time: time))
+            if let target = sustainedStepDown(at: time) {
+                move(to: target, at: time)
+                return level
+            }
+        } else {
+            heavierRun.removeAll()
         }
 
         if reading < level {
             if let since = calmSince {
                 calmCeiling = max(calmCeiling, reading)
-                if time.timeIntervalSince(since) >= Self.recoveryWindowSeconds {
+                let calmFor = time.timeIntervalSince(since)
+                if calmFor >= Self.recoveryWindowSeconds, mayRecover(calmFor: calmFor, roomForModel: roomForModel) {
                     move(to: calmCeiling, at: time)
                 }
             } else {
@@ -211,6 +220,25 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         return level
     }
 
+    /// The level to step down to, when the run of heavier readings is sustained: enough readings,
+    /// spanning enough time. The lightest reading of the most recent span decides, so one spike
+    /// inside the span does not pull the level past what the rest of it showed.
+    private func sustainedStepDown(at time: Date) -> SystemLoadLevel? {
+        // The span reaches back to the newest reading at least `minimumStepDownSpanSeconds` old.
+        guard let spanStart = heavierRun.lastIndex(where: {
+            time.timeIntervalSince($0.time) >= Self.minimumStepDownSpanSeconds
+        }), heavierRun.count - spanStart >= Self.stepDownReadings else { return nil }
+        return heavierRun[spanStart...].map(\.level).min()
+    }
+
+    /// Whether a recovery due by the window may go ahead. Leaving `busy` loads nothing, so only a
+    /// memory step waits for room for the model, and that wait ends after `maximumRoomHoldSeconds`
+    /// of readings without any pressure.
+    private func mayRecover(calmFor: TimeInterval, roomForModel: Bool) -> Bool {
+        guard level >= .memoryShort, !roomForModel else { return true }
+        return calmCeiling == .normal && calmFor >= Self.maximumRoomHoldSeconds
+    }
+
     /// Forgets everything: used when sampling stops (tuning turned off), so the next start does not
     /// act on an old level.
     mutating func reset() {
@@ -220,6 +248,10 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     private mutating func move(to newLevel: SystemLoadLevel, at time: Date) {
         level = newLevel
         levelSince = time
+        // The readings that are still heavier than the new level, consecutively up to now, are
+        // already evidence for the next step: two readings at severe after one at short step to
+        // short and then on to severe without starting over.
+        heavierRun = Array(heavierRun.reversed().prefix { $0.level > newLevel }.reversed())
         calmSince = nil
         calmCeiling = .normal
     }

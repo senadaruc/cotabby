@@ -18,8 +18,12 @@ import Logging
 /// a detached task so a Mac stalled in the VM system cannot stall the main actor. Nothing is
 /// sampled while tuning is off.
 ///
-/// At launch the first few samples come `launchBurstIntervalSeconds` apart, so a Mac that is already
-/// thrashing is recognised within seconds, before the local model loads (`waitForLaunchVerdict`).
+/// At launch the first two samples come `launchBurstIntervalSeconds` apart, so a healthy Mac gets
+/// its verdict (`waitForLaunchVerdict`) within about two seconds and loads its model. When those
+/// readings show memory being fought over, launch holds the model load and memory's engine and the
+/// monitor keeps reading every `launchHoldIntervalSeconds` until the readings span the tracker's
+/// step-down window: a sustained load then steps the level down before anything loads, and a
+/// login-time spike does not. `launchVerdictMaximumWaitSeconds` bounds the hold.
 @MainActor
 final class SystemLoadMonitor: ObservableObject {
     /// The level to act on, after hysteresis. Normal while sampling is off.
@@ -33,11 +37,15 @@ final class SystemLoadMonitor: ObservableObject {
     /// Seconds between samples in steady state. Slow on purpose: the levels change on the scale of
     /// minutes, and each step down already waits for two readings.
     nonisolated static let sampleIntervalSeconds: TimeInterval = 15
-    /// Seconds between the first samples after sampling starts.
+    /// Seconds between the first two samples after sampling starts (the first has no rates).
     nonisolated static let launchBurstIntervalSeconds: TimeInterval = 2
-    /// Readings taken at the burst interval: the first has no rates; the next two give the two
-    /// consecutive rate-based readings a step down needs.
-    nonisolated static let launchBurstReadings = 3
+    /// Seconds between samples while launch is held on readings that showed memory pressure.
+    nonisolated static let launchHoldIntervalSeconds: TimeInterval = 5
+    /// The longest launch waits for a verdict, from the first sample.
+    nonisolated static let launchVerdictMaximumWaitSeconds: TimeInterval = 25
+    /// The same bound counted in readings, for a clock that does not advance as expected: the
+    /// burst pair plus the hold readings that fit in the maximum wait.
+    nonisolated static let launchVerdictMaximumReadings = 2 + Int(launchVerdictMaximumWaitSeconds / launchHoldIntervalSeconds)
 
     /// Reads one sample (a syscall; called off the main actor). The sample's own timestamp is the
     /// monitor's clock, so tests drive time by the samples they hand in.
@@ -56,8 +64,11 @@ final class SystemLoadMonitor: ObservableObject {
     private var tracker = SystemLoadTracker()
     private var previousSample: SystemLoadSample?
     private var loop: Task<Void, Never>?
-    /// Readings since sampling started, for the launch verdict.
-    private var readingsSinceStart = 0
+    /// Launch-verdict evidence since sampling started: when the first sample and the first reading
+    /// with rates came, and whether any reading showed memory pressure.
+    private var firstSampleAt: Date?
+    private var firstRateReadingAt: Date?
+    private var sawMemoryPressure = false
     private var hasVerdict = false
     private var verdictWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -77,7 +88,9 @@ final class SystemLoadMonitor: ObservableObject {
         guard active != isActive else { return }
         isActive = active
         if active {
-            readingsSinceStart = 0
+            firstSampleAt = nil
+            firstRateReadingAt = nil
+            sawMemoryPressure = false
             hasVerdict = false
             loop = Task { [weak self] in await self?.runLoop() }
         } else {
@@ -94,8 +107,9 @@ final class SystemLoadMonitor: ObservableObject {
 
     /// Returns once the monitor has a first verdict on the Mac's load, so launch can decide what to
     /// load with it in hand. Immediate when sampling is off or a verdict exists. Otherwise after the
-    /// first reading when that already looks normal (a healthy Mac does not wait), or after the
-    /// launch burst (about four seconds) when it does not.
+    /// first reading with rates when that shows no memory pressure (about two seconds), or, when it
+    /// does, once the readings span the step-down window (the level has then stepped down if the
+    /// pressure was sustained), and never later than `launchVerdictMaximumWaitSeconds`.
     func waitForLaunchVerdict() async {
         guard isActive, !hasVerdict else { return }
         await withCheckedContinuation { continuation in
@@ -120,8 +134,17 @@ final class SystemLoadMonitor: ObservableObject {
                 CotabbyLogger.runtime.debug("System load sample unavailable", metadata: ["stage": "system-load"])
                 resolveVerdict()
             }
-            let interval = attempts < Self.launchBurstReadings
-                ? Self.launchBurstIntervalSeconds : Self.sampleIntervalSeconds
+            if !hasVerdict, attempts >= Self.launchVerdictMaximumReadings {
+                resolveVerdict()
+            }
+            let interval: TimeInterval
+            if attempts < 2 {
+                interval = Self.launchBurstIntervalSeconds
+            } else if !hasVerdict {
+                interval = Self.launchHoldIntervalSeconds
+            } else {
+                interval = Self.sampleIntervalSeconds
+            }
             do {
                 try await sleep(interval)
             } catch {
@@ -135,12 +158,14 @@ final class SystemLoadMonitor: ObservableObject {
     func ingest(_ sample: SystemLoadSample) {
         let measurement = SystemLoadMeasurement(current: sample, previous: previousSample)
         previousSample = sample
-        let classification = SystemLoadPolicy.classify(measurement, modelNeedBytes: modelNeedBytes())
+        let classification = SystemLoadPolicy.classify(measurement)
+        let need = modelNeedBytes()
         let previousLevel = tracker.level
-        let newLevel = tracker.record(classification.level, at: sample.timestamp)
+        let newLevel = tracker.record(
+            classification.level, at: sample.timestamp, roomForModel: need == 0 || measurement.availableBytes >= need
+        )
         lastMeasurement = measurement
         lastClassification = classification
-        readingsSinceStart += 1
 
         // Per-sample detail stays at debug so the info stream carries only transitions.
         CotabbyLogger.runtime.debug(
@@ -151,10 +176,31 @@ final class SystemLoadMonitor: ObservableObject {
         )
         publish(newLevel, from: previousLevel, classification: classification, measurement: measurement)
 
-        if !hasVerdict,
-           readingsSinceStart >= Self.launchBurstReadings || (readingsSinceStart == 1 && classification.level == .normal) {
+        if !hasVerdict, isLaunchVerdictIn(measurement: measurement, classification: classification, at: sample.timestamp) {
             resolveVerdict()
         }
+    }
+
+    /// Whether the readings so far settle what launch may load. A reading without rates says
+    /// nothing about now, so it never settles it; busy (CPU) never holds launch, as it unloads
+    /// nothing.
+    private func isLaunchVerdictIn(
+        measurement: SystemLoadMeasurement,
+        classification: SystemLoadPolicy.Classification,
+        at time: Date
+    ) -> Bool {
+        let start = firstSampleAt ?? time
+        firstSampleAt = start
+        if time.timeIntervalSince(start) >= Self.launchVerdictMaximumWaitSeconds { return true }
+        guard measurement.compressionBytesPerSecond != nil else { return false }
+        let firstRate = firstRateReadingAt ?? time
+        firstRateReadingAt = firstRate
+        if classification.level >= .memoryShort { sawMemoryPressure = true }
+        // A healthy first look releases at once; a committed step down is a verdict; and once the
+        // readings span the step-down window, a pressure that did not step the level down was a spike.
+        return !sawMemoryPressure
+            || tracker.level > .normal
+            || time.timeIntervalSince(firstRate) >= SystemLoadTracker.minimumStepDownSpanSeconds
     }
 
     private func publish(

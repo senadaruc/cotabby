@@ -76,6 +76,50 @@ enum SystemLoadFixtures {
         return (previous, current)
     }
 
+    /// A Mac whose compressor is as large as the overloaded one's (39% of RAM, little free) but has
+    /// stopped growing: no compression, no swapping, CPU 92% idle. The pages it holds are history
+    /// (the compressor only shrinks as they are touched again), and nothing is being fought over
+    /// now, so it must classify normal. Common on a Mac after a heavy session has ended.
+    static func quietLargeCompressorMac(at start: Date = Date(timeIntervalSince1970: 1_000_000)) -> (previous: SystemLoadSample, current: SystemLoadSample) {
+        var (previous, current) = overloadedMac(at: start)
+        current.cumulativeCompressions = previous.cumulativeCompressions
+        let ticks = ticksPerSecond * UInt32(interval)
+        current.cpuTicks = .init(
+            busy: previous.cpuTicks!.busy &+ UInt32(Double(ticks) * 0.08),
+            idle: previous.cpuTicks!.idle &+ UInt32(Double(ticks) * 0.92)
+        )
+        return (previous, current)
+    }
+
+    /// The overloaded Mac sampled at `offsets` seconds after `start`, at its measured rates
+    /// (2,700 pages compressed a second, CPU 16% idle) whatever the spacing of the samples.
+    static func overloadedSamples(at offsets: [TimeInterval], start: Date = Date(timeIntervalSince1970: 1_000_000)) -> [SystemLoadSample] {
+        samples(from: overloadedMac(at: start).previous, at: offsets, compressionsPerSecond: 2_700, idleShare: 0.16)
+    }
+
+    /// The healthy Mac sampled at `offsets` seconds after `start`, at its rates.
+    static func healthySamples(at offsets: [TimeInterval], start: Date = Date(timeIntervalSince1970: 1_000_000)) -> [SystemLoadSample] {
+        samples(from: healthyMac(at: start).previous, at: offsets, compressionsPerSecond: 10, idleShare: 0.92)
+    }
+
+    /// Samples whose cumulative counters follow steady rates from `base`, so a reading taken at any
+    /// offset measures those rates against any earlier one.
+    static func samples(
+        from base: SystemLoadSample, at offsets: [TimeInterval], compressionsPerSecond: Double, idleShare: Double
+    ) -> [SystemLoadSample] {
+        offsets.map { offset in
+            var sample = base
+            sample.timestamp = base.timestamp.addingTimeInterval(offset)
+            sample.cumulativeCompressions = base.cumulativeCompressions + UInt64(compressionsPerSecond * offset)
+            let ticks = Double(ticksPerSecond) * offset
+            sample.cpuTicks = .init(
+                busy: base.cpuTicks!.busy &+ UInt32(ticks * (1 - idleShare)),
+                idle: base.cpuTicks!.idle &+ UInt32(ticks * idleShare)
+            )
+            return sample
+        }
+    }
+
     static func measurement(_ pair: (previous: SystemLoadSample, current: SystemLoadSample)) -> SystemLoadMeasurement {
         SystemLoadMeasurement(current: pair.current, previous: pair.previous)
     }

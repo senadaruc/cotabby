@@ -67,61 +67,67 @@ final class SystemLoadPolicyTests: XCTestCase {
 
     func test_theMeasuredOverloadedMacIsMemorySevere() {
         let measured = SystemLoadFixtures.measurement(SystemLoadFixtures.overloadedMac())
-        XCTAssertEqual(SystemLoadPolicy.classify(measured, modelNeedBytes: 0).level, .memorySevere)
-        XCTAssertEqual(SystemLoadPolicy.classify(measured, modelNeedBytes: 6_700_259_616).level, .memorySevere)
+        XCTAssertEqual(SystemLoadPolicy.classify(measured).level, .memorySevere)
     }
 
     func test_aHealthyIdleMacIsNormal() {
         let measured = SystemLoadFixtures.measurement(SystemLoadFixtures.healthyMac())
-        let classification = SystemLoadPolicy.classify(measured, modelNeedBytes: 6_700_259_616)
+        let classification = SystemLoadPolicy.classify(measured)
         XCTAssertEqual(classification.level, .normal)
     }
 
-    func test_severeNeedsMemoryToBeChurningNow() {
-        // The same big compressor with no rate yet (first sample) is not severe: it may be the past.
+    func test_aReadingWithoutRatesSaysNothingAboutNow() {
+        // The same big compressor with no rate yet (first sample): it may be the past, so it is
+        // no evidence of load at all. The monitor does not release launch on such a reading.
         let measured = SystemLoadMeasurement(current: SystemLoadFixtures.overloadedMac().current, previous: nil)
-        XCTAssertEqual(SystemLoadPolicy.classify(measured, modelNeedBytes: 0).level, .busy)
+        XCTAssertEqual(SystemLoadPolicy.classify(measured).level, .normal)
     }
 
-    func test_aBigCompressorThatStoppedGrowingIsBusyUntilTheModelWouldNotFit() {
-        let settled = measurement(availableGiB: 2, compressorShare: 0.39, compressionMBps: 0.5)
-        XCTAssertEqual(SystemLoadPolicy.classify(settled, modelNeedBytes: 0).level, .busy)
-        XCTAssertEqual(SystemLoadPolicy.classify(settled, modelNeedBytes: 3 * gib).level, .memoryShort,
-                       "with a fifth of RAM compressed, a model that does not fit in what is free must not load")
-        XCTAssertEqual(SystemLoadPolicy.classify(settled, modelNeedBytes: 1 * gib).level, .busy)
+    func test_aLargeQuietCompressorWithAnIdleCPUIsNormal() {
+        let quiet = SystemLoadFixtures.measurement(SystemLoadFixtures.quietLargeCompressorMac())
+        XCTAssertEqual(quiet.compressorShare, 0.39, accuracy: 0.001)
+        XCTAssertLessThan(quiet.availableBytes, SystemLoadFixtures.gib, "little is free, yet nothing is moving")
+        XCTAssertEqual(SystemLoadPolicy.classify(quiet).level, .normal, "static facts are history, not load")
+    }
+
+    func test_staticFactsAloneNeverMakeTheMacBusy() {
+        let settled = measurement(availableGiB: 0.3, compressorShare: 0.39, compressionMBps: 0.5, swapoutMBps: 0)
+        XCTAssertEqual(SystemLoadPolicy.classify(settled).level, .normal)
     }
 
     func test_steadyCompressionWithATightCompressorIsMemoryShort() {
         let compressing = measurement(availableGiB: 3, compressorShare: 0.22, compressionMBps: 10)
-        XCTAssertEqual(SystemLoadPolicy.classify(compressing, modelNeedBytes: 0).level, .memoryShort)
+        XCTAssertEqual(SystemLoadPolicy.classify(compressing).level, .memoryShort)
     }
 
     func test_swappingHardIsSevereWhateverTheCompressor() {
         let swapping = measurement(availableGiB: 3, compressorShare: 0.05, compressionMBps: 1, swapoutMBps: 30)
-        XCTAssertEqual(SystemLoadPolicy.classify(swapping, modelNeedBytes: 0).level, .memorySevere)
+        XCTAssertEqual(SystemLoadPolicy.classify(swapping).level, .memorySevere)
     }
 
     func test_modestSwappingIsMemoryShort() {
         let swapping = measurement(availableGiB: 3, compressorShare: 0.05, compressionMBps: 1, swapoutMBps: 5)
-        XCTAssertEqual(SystemLoadPolicy.classify(swapping, modelNeedBytes: 0).level, .memoryShort)
+        XCTAssertEqual(SystemLoadPolicy.classify(swapping).level, .memoryShort)
     }
 
     func test_aSaturatedCPUAloneIsBusy() {
         let saturated = measurement(cpuIdle: 0.1)
-        let classification = SystemLoadPolicy.classify(saturated, modelNeedBytes: 0)
+        let classification = SystemLoadPolicy.classify(saturated)
         XCTAssertEqual(classification.level, .busy)
         XCTAssertTrue(classification.reason.contains("CPU"), classification.reason)
     }
 
-    func test_littleAvailableMemoryOrSteadyCompressionAloneIsBusy() {
-        XCTAssertEqual(SystemLoadPolicy.classify(measurement(availableGiB: 0.5), modelNeedBytes: 0).level, .busy)
-        XCTAssertEqual(SystemLoadPolicy.classify(measurement(compressionMBps: 3), modelNeedBytes: 0).level, .busy)
+    func test_steadyCompressionOrSwappingAloneIsBusy() {
+        XCTAssertEqual(SystemLoadPolicy.classify(measurement(compressionMBps: 3)).level, .busy)
+        XCTAssertEqual(SystemLoadPolicy.classify(measurement(swapoutMBps: 2)).level, .busy)
+        XCTAssertEqual(SystemLoadPolicy.classify(measurement(availableGiB: 0.5)).level, .normal,
+                       "little available with nothing moving is not load")
     }
 
     func test_everyClassificationCarriesAReason() {
-        let severe = SystemLoadPolicy.classify(SystemLoadFixtures.measurement(SystemLoadFixtures.overloadedMac()), modelNeedBytes: 0)
+        let severe = SystemLoadPolicy.classify(SystemLoadFixtures.measurement(SystemLoadFixtures.overloadedMac()))
         XCTAssertTrue(severe.reason.contains("39%"), severe.reason)
-        XCTAssertFalse(SystemLoadPolicy.classify(measurement(), modelNeedBytes: 0).reason.isEmpty)
+        XCTAssertFalse(SystemLoadPolicy.classify(measurement()).reason.isEmpty)
     }
 
     // MARK: - Hysteresis
@@ -188,6 +194,76 @@ final class SystemLoadPolicyTests: XCTestCase {
         // A gap also breaks a recovery window: calm before and after does not add up.
         _ = feed(&tracker, Array(repeating: .normal, count: 15), from: 630)
         XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 10), from: 2_000), .memorySevere)
+    }
+
+    func test_readingsSecondsApartStepDownOnlyOnceTheySpanFifteenSeconds() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 0, every: 2), .normal,
+                       "four seconds of compression at login is not sustained")
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(12)), .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(15)), .memorySevere)
+    }
+
+    func test_aLoginSpikeFollowedByCalmNeverStepsDown() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0, every: 2)
+        XCTAssertEqual(feed(&tracker, [.normal, .normal, .normal], from: 7, every: 5), .normal)
+    }
+
+    func test_aStepDownGoesToTheLightestReadingOfTheFifteenSecondsBehindIt() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(feed(&tracker, [.memoryShort, .memorySevere, .memorySevere, .memorySevere], from: 0, every: 5),
+                       .memoryShort)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(20)), .memorySevere)
+    }
+
+    // MARK: - Room for the model (a brake on recovery only)
+
+    private func feedWithoutRoom(
+        _ tracker: inout SystemLoadTracker, _ levels: [SystemLoadLevel], from offset: TimeInterval
+    ) -> SystemLoadLevel {
+        var result = tracker.level
+        for (index, level) in levels.enumerated() {
+            result = tracker.record(level, at: start.addingTimeInterval(offset + Double(index) * 15), roomForModel: false)
+        }
+        return result
+    }
+
+    func test_noRoomForTheModelNeverStepsDown() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 10), from: 0), .normal)
+    }
+
+    func test_noRoomForTheModelHoldsRecoveryFromAMemoryStepUntilThereIsRoom() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        // 300 s of calm, but the user's model would not fit: no reload into a Mac that cannot hold it.
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 30), from: 30), .memorySevere)
+        XCTAssertEqual(tracker.record(.normal, at: start.addingTimeInterval(480)), .normal, "room again: recover")
+    }
+
+    func test_theRoomBrakeLetsGoAfterFifteenQuietMinutes() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memoryShort, .memoryShort], from: 0)
+        // Calm from t=30; the hold ends 900 s later whatever the room, so a Mac that simply has
+        // little free memory is not kept on the fallback forever.
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 60), from: 30), .memoryShort)
+        XCTAssertEqual(feedWithoutRoom(&tracker, [.normal], from: 930), .normal)
+    }
+
+    func test_theRoomBrakeHoldsWhileThereIsStillActivePressure() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .busy, count: 70), from: 30), .memorySevere,
+                       "busy readings are pressure: no forced recovery into a model that does not fit")
+        XCTAssertEqual(tracker.record(.busy, at: start.addingTimeInterval(1_100)), .busy)
+    }
+
+    func test_recoveryFromBusyIgnoresRoom() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.busy, .busy], from: 0)
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 21), from: 30), .normal,
+                       "leaving busy loads nothing, so room does not matter")
     }
 
     func test_resetReturnsToNormal() {

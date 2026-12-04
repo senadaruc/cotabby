@@ -27,6 +27,17 @@ final class RuntimeBootstrapModel: ObservableObject {
         modelOverrideFilename ?? selectedModelFilename
     }
 
+    /// The model the runtime holds or is mapping right now, or nil when it holds none. A load in
+    /// progress counts: the load monitor measures what the model still needs on top of this, and a
+    /// model that is being mapped must not count against itself (its pages arriving would make the
+    /// Mac look too tight for the very model that is filling it).
+    var residentOrLoadingModelFilename: String? {
+        switch state {
+        case .starting, .loading, .ready: return effectiveModelFilename
+        case .idle, .failed: return nil
+        }
+    }
+
     private let runtimeManager: LlamaRuntimeManager
     private let userDefaults: UserDefaults
     private var cancellables = Set<AnyCancellable>()

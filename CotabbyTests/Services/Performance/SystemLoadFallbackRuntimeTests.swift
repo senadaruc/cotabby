@@ -143,6 +143,20 @@ final class SystemLoadFallbackRuntimeTests: XCTestCase {
         XCTAssertEqual(rig.runtimeModel.diagnostics.modelFilePath?.hasSuffix("small.gguf"), true)
     }
 
+    func test_aModelBeingLoadedCountsAsResident() async throws {
+        let rig = try makeRig(files: ["big.gguf": 2_000, "small.gguf": 1_000], selected: "big.gguf")
+        XCTAssertNil(rig.runtimeModel.residentOrLoadingModelFilename)
+        rig.loader.hold("big.gguf")
+        defer { rig.loader.release("big.gguf", count: 5) }
+        rig.runtimeModel.startIfNeeded()
+        await waitUntil { rig.loader.loads == ["big.gguf"] }
+        XCTAssertEqual(rig.runtimeModel.residentOrLoadingModelFilename, "big.gguf",
+                       "a load in progress must not count against itself")
+        rig.loader.release("big.gguf")
+        await waitUntil { self.isReady(rig.runtimeModel) }
+        XCTAssertEqual(rig.runtimeModel.residentOrLoadingModelFilename, "big.gguf")
+    }
+
     func test_aSuspensionDuringALoadLeavesTheRuntimeUnloadedAndRecoveryLoadsAgain() async throws {
         let rig = try makeRig(files: ["big.gguf": 2_000, "small.gguf": 1_000], selected: "big.gguf")
         rig.loader.hold("big.gguf")
