@@ -198,12 +198,20 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 10), from: 2_000), .memorySevere)
     }
 
-    func test_readingsSecondsApartStepDownOnlyOnceTheySpanFifteenSeconds() {
+    func test_readingsSecondsApartStepDownOnlyOnceTheySpanTheStepDownWindow() {
         var tracker = SystemLoadTracker()
         XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 0, every: 2), .normal,
                        "four seconds of compression at login is not sustained")
-        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(12)), .normal)
-        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(15)), .memorySevere)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(10)), .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(12)), .memorySevere)
+    }
+
+    /// Two steady readings are one sampling interval apart, give or take timer slack: the window
+    /// sits below the 15 s cadence so a reading that comes a little early still counts.
+    func test_twoSteadyReadingsStepDownEvenWhenTheTimerFiresEarly() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(tracker.record(.memorySevere, at: start), .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(14.5)), .memorySevere)
     }
 
     func test_aLoginSpikeFollowedByCalmNeverStepsDown() {
@@ -212,7 +220,7 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(feed(&tracker, [.normal, .normal, .normal], from: 7, every: 5), .normal)
     }
 
-    func test_aStepDownGoesToTheLightestReadingOfTheFifteenSecondsBehindIt() {
+    func test_aStepDownGoesToTheLightestReadingOfTheWindowBehindIt() {
         var tracker = SystemLoadTracker()
         XCTAssertEqual(feed(&tracker, [.memoryShort, .memorySevere, .memorySevere, .memorySevere], from: 0, every: 5),
                        .memoryShort)

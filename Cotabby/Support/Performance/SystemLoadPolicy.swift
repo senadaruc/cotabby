@@ -170,7 +170,8 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 /// together span at least `minimumStepDownSpanSeconds`, and goes to the lightest of the readings in
 /// the last such span. At the steady 15 s cadence that is two readings in a row; the readings two
 /// seconds apart at launch cannot step down by themselves, so a few seconds of compression at
-/// login is not taken for a thrashing Mac.
+/// login is not taken for a thrashing Mac. The threshold is checked on timestamps, so a reading
+/// that arrives early never needs a third.
 ///
 /// Stepping back up waits until every reading for `recoveryWindowSeconds` has been lighter than the
 /// current level, then moves to the heaviest level seen in that window. Each step up can reload a
@@ -194,8 +195,10 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 nonisolated struct SystemLoadTracker: Equatable, Sendable {
     /// Readings in a row heavier than the level needed to step down.
     static let stepDownReadings = 2
-    /// How long those readings must span: one steady sampling interval.
-    static let minimumStepDownSpanSeconds: TimeInterval = 15
+    /// How long those readings must span. Safely below the 15 s steady cadence, so two consecutive
+    /// steady readings qualify even when the timer fires a little early (a sleep is never exact),
+    /// and well above the 2 s launch burst, so a few seconds of compression at login do not.
+    static let minimumStepDownSpanSeconds: TimeInterval = 12
     /// How long every reading must stay lighter before the level steps up.
     static let recoveryWindowSeconds: TimeInterval = 300
     /// The longest recovery from a memory step waits for room for the model, once nothing presses.

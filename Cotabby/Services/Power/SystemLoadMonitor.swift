@@ -39,8 +39,11 @@ final class SystemLoadMonitor: ObservableObject {
     nonisolated static let sampleIntervalSeconds: TimeInterval = 15
     /// Seconds between the first two samples after sampling starts (the first has no rates).
     nonisolated static let launchBurstIntervalSeconds: TimeInterval = 2
-    /// Seconds between samples while launch is held on readings that showed memory pressure.
-    nonisolated static let launchHoldIntervalSeconds: TimeInterval = 5
+    /// Seconds between samples while launch is held on readings that showed memory pressure. Half
+    /// the tracker's step-down window, so the rate readings at 2, 8 and 14 s span it exactly: the
+    /// third rate reading settles a held launch, the shortest hold that can tell a sustained load
+    /// from a login spike.
+    nonisolated static let launchHoldIntervalSeconds: TimeInterval = SystemLoadTracker.minimumStepDownSpanSeconds / 2
     /// The longest launch waits for a verdict, from the first sample.
     nonisolated static let launchVerdictMaximumWaitSeconds: TimeInterval = 25
     /// The same bound counted in readings, for a clock that does not advance as expected: the

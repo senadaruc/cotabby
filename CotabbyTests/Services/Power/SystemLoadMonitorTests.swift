@@ -126,7 +126,7 @@ final class SystemLoadMonitorTests: XCTestCase {
     }
 
     func test_aSustainedOverloadIsSevereBeforeLaunchLoadsAnything() async {
-        let reader = ScriptedReader(SystemLoadFixtures.overloadedSamples(at: [0, 2, 7, 12, 17, 22, 27]))
+        let reader = ScriptedReader(SystemLoadFixtures.overloadedSamples(at: [0, 2, 8, 14, 20, 26]))
         let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
         var levelsBeforeVerdict: [SystemLoadLevel] = []
         let watch = monitor.$level.sink { levelsBeforeVerdict.append($0) }
@@ -134,20 +134,20 @@ final class SystemLoadMonitorTests: XCTestCase {
         await monitor.waitForLaunchVerdict()
         watch.cancel()
         XCTAssertEqual(monitor.level, .memorySevere, "launch is released only once the level has stepped down")
-        XCTAssertEqual(reader.callCount, 5, "readings at 0, 2, 7, 12 and 17 s: the rate readings span 15 s")
+        XCTAssertEqual(reader.callCount, 4, "readings at 0, 2, 8 and 14 s: the rate readings span 12 s")
         XCTAssertEqual(levelsBeforeVerdict, [.normal, .memorySevere])
         monitor.setActive(false)
     }
 
     func test_aLoginSpikeHoldsLaunchBrieflyButNeverStepsDown() async {
-        let spike = SystemLoadFixtures.overloadedSamples(at: [0, 2, 7])
-        let calm = SystemLoadFixtures.samples(from: spike[2], at: [5, 10, 15, 20], compressionsPerSecond: 10, idleShare: 0.92)
+        let spike = SystemLoadFixtures.overloadedSamples(at: [0, 2, 8])
+        let calm = SystemLoadFixtures.samples(from: spike[2], at: [6, 12, 18], compressionsPerSecond: 10, idleShare: 0.92)
         let reader = ScriptedReader(spike + calm)
         let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
         monitor.setActive(true)
         await monitor.waitForLaunchVerdict()
-        XCTAssertEqual(monitor.level, .normal, "five seconds of compression at login is not a thrashing Mac")
-        XCTAssertEqual(reader.callCount, 5, "held until the rate readings span 15 s (2 to 17 s)")
+        XCTAssertEqual(monitor.level, .normal, "six seconds of compression at login is not a thrashing Mac")
+        XCTAssertEqual(reader.callCount, 4, "held until the rate readings span 12 s (2 to 14 s)")
         monitor.setActive(false)
     }
 
@@ -162,7 +162,7 @@ final class SystemLoadMonitorTests: XCTestCase {
     }
 
     func test_turningOffStopsSamplingAndForgetsTheLevel() async {
-        let reader = ScriptedReader(SystemLoadFixtures.overloadedSamples(at: [0, 2, 7, 12, 17]))
+        let reader = ScriptedReader(SystemLoadFixtures.overloadedSamples(at: [0, 2, 8, 14]))
         let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
         monitor.setActive(true)
         await monitor.waitForLaunchVerdict()
