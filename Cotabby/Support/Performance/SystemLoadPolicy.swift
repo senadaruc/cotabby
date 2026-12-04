@@ -123,6 +123,46 @@ nonisolated enum SystemLoadPolicy {
     }
 }
 
+/// Bytes the local model still needs to load at each level Cotabby can recover to, on top of the
+/// model the runtime holds now. The memory-short step can load a different (smaller) model than the
+/// user's own, so recovery into it is measured against that model, not the user's.
+/// Computed by `SystemLoadFallbackPolicy.modelNeeds`; zero means nothing to load.
+nonisolated struct SystemLoadModelNeeds: Equatable, Sendable {
+    /// At `normal` and `busy`: the user's own model.
+    var userModelBytes: UInt64 = 0
+    /// At `memoryShort`: what the fallback loads there (usually a smaller model).
+    var memoryShortBytes: UInt64 = 0
+
+    static let nothing = SystemLoadModelNeeds()
+}
+
+/// Whether the memory available covers what a level would load: the one input `SystemLoadTracker`
+/// takes besides the readings. A value, so the tracker stays pure.
+nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
+    var forUserModel: Bool
+    var forMemoryShortModel: Bool
+
+    /// Room for everything (nothing to load, or plenty of memory).
+    static let ample = SystemLoadModelRoom(forUserModel: true, forMemoryShortModel: true)
+    /// Room for nothing.
+    static let tight = SystemLoadModelRoom(forUserModel: false, forMemoryShortModel: false)
+
+    init(forUserModel: Bool, forMemoryShortModel: Bool) {
+        self.forUserModel = forUserModel
+        self.forMemoryShortModel = forMemoryShortModel
+    }
+
+    init(needs: SystemLoadModelNeeds, availableBytes: UInt64) {
+        forUserModel = availableBytes >= needs.userModelBytes
+        forMemoryShortModel = availableBytes >= needs.memoryShortBytes
+    }
+
+    /// Whether moving to `level` would load a model that fits.
+    func covers(_ level: SystemLoadLevel) -> Bool {
+        level >= .memoryShort ? forMemoryShortModel : forUserModel
+    }
+}
+
 /// Turns a stream of classified readings into the level Cotabby acts on, with hysteresis.
 ///
 /// Stepping down (to a heavier load) is prompt but never on one reading, nor on a few seconds of
@@ -137,11 +177,14 @@ nonisolated enum SystemLoadPolicy {
 /// model, which on a loaded Mac is itself expensive, so recovery is slow on purpose; a heavier
 /// reading in the window restarts it.
 ///
-/// Recovery out of a memory step is also braked by room for the model (`roomForModel`, whether what
-/// is available covers what the user's model still needs): no reload into a Mac that cannot hold
-/// it. The brake is bounded: after `maximumRoomHoldSeconds` of readings that were all normal (no
-/// active pressure at all), recovery goes ahead anyway, so a Mac that simply has little free memory
-/// is not held on the fallback forever. Room never steps the level down.
+/// Recovery out of a memory step is also braked by room for the model (`SystemLoadModelRoom`,
+/// whether what is available covers what the target level would load: the user's model when
+/// recovering to normal or busy, the smaller fallback model when recovering from a full memory to
+/// the short step): no reload into a Mac that cannot hold it. The brake is bounded: after
+/// `maximumRoomHoldSeconds` of readings in a row that were all normal (no active pressure at all),
+/// recovery goes ahead anyway, so a Mac that simply has little free memory is not held on the
+/// fallback forever. That run is counted on its own, so busy readings earlier in a calm stretch
+/// delay the waiver but cannot cancel it. Room never steps the level down.
 ///
 /// A gap longer than `maximumReadingGapSeconds` (the Mac slept, sampling was off) forgets the
 /// unconfirmed evidence on both sides: readings across a sleep are not consecutive. The level itself
@@ -176,20 +219,31 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     private var calmSince: Date?
     /// The heaviest reading in that run, which is where a step up lands.
     private var calmCeiling: SystemLoadLevel = .normal
+    /// When the current run of normal readings began; nil when the last reading was not normal.
+    /// Only the room waiver reads it. Kept apart from `calmSince`/`calmCeiling` because those
+    /// describe the whole calm run, where one busy reading would hold the ceiling above normal
+    /// for as long as the run lasts.
+    private var normalSince: Date?
 
     init() {}
 
-    /// Folds in one reading and returns the level to act on. `roomForModel` says whether the memory
-    /// available covers what the user's model still needs; it only brakes recovery.
+    /// Folds in one reading and returns the level to act on. `room` says whether the memory
+    /// available covers what each level would load; it only brakes recovery.
     @discardableResult
-    mutating func record(_ reading: SystemLoadLevel, at time: Date, roomForModel: Bool = true) -> SystemLoadLevel {
+    mutating func record(_ reading: SystemLoadLevel, at time: Date, room: SystemLoadModelRoom = .ample) -> SystemLoadLevel {
         if let last = lastReadingAt,
            time < last || time.timeIntervalSince(last) > Self.maximumReadingGapSeconds {
             heavierRun.removeAll()
             calmSince = nil
             calmCeiling = .normal
+            normalSince = nil
         }
         lastReadingAt = time
+        if reading == .normal {
+            if normalSince == nil { normalSince = time }
+        } else {
+            normalSince = nil
+        }
         if levelSince == nil { levelSince = time }
 
         if reading > level {
@@ -206,7 +260,7 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
             if let since = calmSince {
                 calmCeiling = max(calmCeiling, reading)
                 let calmFor = time.timeIntervalSince(since)
-                if calmFor >= Self.recoveryWindowSeconds, mayRecover(calmFor: calmFor, roomForModel: roomForModel) {
+                if calmFor >= Self.recoveryWindowSeconds, mayRecover(at: time, room: room) {
                     move(to: calmCeiling, at: time)
                 }
             } else {
@@ -232,11 +286,12 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     }
 
     /// Whether a recovery due by the window may go ahead. Leaving `busy` loads nothing, so only a
-    /// memory step waits for room for the model, and that wait ends after `maximumRoomHoldSeconds`
-    /// of readings without any pressure.
-    private func mayRecover(calmFor: TimeInterval, roomForModel: Bool) -> Bool {
-        guard level >= .memoryShort, !roomForModel else { return true }
-        return calmCeiling == .normal && calmFor >= Self.maximumRoomHoldSeconds
+    /// memory step waits for room for what its target level loads, and that wait ends once the
+    /// readings have been normal for `maximumRoomHoldSeconds` in a row.
+    private func mayRecover(at time: Date, room: SystemLoadModelRoom) -> Bool {
+        guard level >= .memoryShort, !room.covers(calmCeiling) else { return true }
+        guard let normalSince else { return false }
+        return time.timeIntervalSince(normalSince) >= Self.maximumRoomHoldSeconds
     }
 
     /// Forgets everything: used when sampling stops (tuning turned off), so the next start does not

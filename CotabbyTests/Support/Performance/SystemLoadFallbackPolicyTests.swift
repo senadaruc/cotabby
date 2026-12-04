@@ -144,9 +144,9 @@ final class SystemLoadFallbackPolicyTests: XCTestCase {
     func test_modelNeedIsWhatTheSelectedModelAddsToWhatIsResident() {
         let big = "gemma-4-E4B-UD-Q5_K_XL.gguf", small = "gemma-4-E2B-i1-Q4_K_M.gguf"
         func need(_ engine: SuggestionEngineKind = .llamaOpenSource, selected: String? = big, resident: String?) -> UInt64 {
-            SystemLoadFallbackPolicy.modelNeedBytes(
-                selectedEngine: engine, selectedModelFilename: selected, residentModelFilename: resident, installedModels: installed
-            )
+            SystemLoadFallbackPolicy.modelNeeds(
+                for: input(level: .memorySevere, engine: engine, model: selected), residentModelFilename: resident
+            ).userModelBytes
         }
         XCTAssertEqual(need(resident: nil), 6_700_259_616, "nothing loaded: the whole model")
         XCTAssertEqual(need(resident: small), 6_700_259_616 - 3_467_429_152, "on the smaller model: the difference")
@@ -154,6 +154,24 @@ final class SystemLoadFallbackPolicyTests: XCTestCase {
         XCTAssertEqual(need(selected: small, resident: big), 0, "never negative")
         XCTAssertEqual(need(.appleIntelligence, resident: nil), 0, "no local model in use")
         XCTAssertEqual(need(selected: "missing.gguf", resident: nil), 0, "unknown size")
+    }
+
+    /// Recovering from a full memory to the memory-short step loads the smaller model, not the
+    /// user's: that is the room the step needs.
+    func test_theMemoryShortNeedIsWhatThatStepWouldLoad() {
+        let small = "gemma-4-E2B-i1-Q4_K_M.gguf"
+        func needs(mode: PerformanceTuningMode = .balanced, model: String = "gemma-4-E4B-UD-Q5_K_XL.gguf",
+                   resident: String? = nil) -> SystemLoadModelNeeds {
+            SystemLoadFallbackPolicy.modelNeeds(
+                for: input(level: .memorySevere, mode: mode, model: model), residentModelFilename: resident
+            )
+        }
+        XCTAssertEqual(needs().memoryShortBytes, 3_467_429_152, "the smaller model")
+        XCTAssertEqual(needs(resident: small).memoryShortBytes, 0, "already on the smaller model")
+        XCTAssertEqual(needs(model: small).memoryShortBytes, 3_467_429_152,
+                       "no smaller model: the short step keeps the user's own")
+        XCTAssertEqual(needs(mode: .maxQuality).memoryShortBytes, 6_700_259_616,
+                       "Max Quality does not react to short memory: the user's model")
     }
 
     // MARK: - Status line

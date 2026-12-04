@@ -127,22 +127,32 @@ enum SystemLoadFallbackPolicy {
             .min { $0.sizeBytes < $1.sizeBytes }
     }
 
-    /// Bytes the user's selected local model still needs to load on top of the model the runtime
-    /// holds now (`resident`, nil when nothing is loaded). Zero when the engine is not the local
-    /// model, the selection is unknown, or it is already resident. This is what keeps a tight Mac
-    /// from stepping back up to a model it cannot hold: `SystemLoadPolicy.classify` reads memory as
-    /// short while less than this is available.
-    static func modelNeedBytes(
-        selectedEngine: SuggestionEngineKind,
-        selectedModelFilename: String?,
-        residentModelFilename: String?,
-        installedModels: [InstalledModel]
-    ) -> UInt64 {
-        guard selectedEngine == .llamaOpenSource,
-              let selected = installedModels.first(where: { $0.filename == selectedModelFilename })
-        else { return 0 }
-        let resident = installedModels.first { $0.filename == residentModelFilename }?.sizeBytes ?? 0
-        return selected.sizeBytes > resident ? selected.sizeBytes - resident : 0
+    /// Bytes each level Cotabby can recover to would still load on top of the model the runtime
+    /// holds now (`resident`, nil when nothing is loaded), from the decision that level would bring.
+    /// This keeps a tight Mac from stepping back up to a model it cannot hold, and lets it step from
+    /// a full memory to the short step when the smaller model that step loads fits.
+    static func modelNeeds(for input: Input, residentModelFilename: String?) -> SystemLoadModelNeeds {
+        func need(at level: SystemLoadLevel) -> UInt64 {
+            var atLevel = input
+            atLevel.level = level
+            let decision = decide(atLevel)
+            let engine = decision.engineOverride ?? input.selectedEngine
+            guard engine == .llamaOpenSource, !decision.suspendsLocalModel else { return 0 }
+            return loadBytes(
+                of: decision.modelOverrideFilename ?? input.selectedModelFilename,
+                resident: residentModelFilename, among: input.installedModels
+            )
+        }
+        // Asking the decision itself keeps this in step with what each level really loads: the
+        // smaller model in Balanced, the user's own when no smaller one is installed or the mode
+        // (Max Quality) does not react to short memory.
+        return SystemLoadModelNeeds(userModelBytes: need(at: .normal), memoryShortBytes: need(at: .memoryShort))
+    }
+
+    private static func loadBytes(of filename: String?, resident: String?, among models: [InstalledModel]) -> UInt64 {
+        guard let model = models.first(where: { $0.filename == filename }) else { return 0 }
+        let residentBytes = models.first { $0.filename == resident }?.sizeBytes ?? 0
+        return model.sizeBytes > residentBytes ? model.sizeBytes - residentBytes : 0
     }
 
     static func isCompletionModel(_ filename: String) -> Bool {

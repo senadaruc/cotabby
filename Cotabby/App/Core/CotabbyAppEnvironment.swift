@@ -765,7 +765,7 @@ final class CotabbyAppEnvironment {
                 tuner: performanceTuner
             )
         )
-        systemLoadMonitor.modelNeedBytes = Self.modelNeedBytes(
+        systemLoadMonitor.modelNeeds = Self.modelNeeds(
             controller: systemLoadFallbackController, runtimeModel: runtimeModel
         )
         self.systemLoadFallbackController = systemLoadFallbackController
@@ -924,15 +924,14 @@ final class CotabbyAppEnvironment {
     /// What the load monitor compares available memory against when deciding whether to recover:
     /// the bytes the user's model still needs on top of the one held or being loaded now. The sizes come from
     /// the fallback's latest inputs, so files are not measured again on each sample.
-    private static func modelNeedBytes(
+    private static func modelNeeds(
         controller: SystemLoadFallbackController,
         runtimeModel: RuntimeBootstrapModel
-    ) -> @MainActor () -> UInt64 {
+    ) -> @MainActor () -> SystemLoadModelNeeds {
         { [weak controller, weak runtimeModel] in
-            guard let input = controller?.lastInput, let runtimeModel else { return 0 }
-            return SystemLoadFallbackPolicy.modelNeedBytes(
-                selectedEngine: input.selectedEngine, selectedModelFilename: input.selectedModelFilename,
-                residentModelFilename: runtimeModel.residentOrLoadingModelFilename, installedModels: input.installedModels
+            guard let input = controller?.lastInput, let runtimeModel else { return .nothing }
+            return SystemLoadFallbackPolicy.modelNeeds(
+                for: input, residentModelFilename: runtimeModel.residentOrLoadingModelFilename
             )
         }
     }

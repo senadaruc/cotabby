@@ -226,7 +226,7 @@ final class SystemLoadPolicyTests: XCTestCase {
     ) -> SystemLoadLevel {
         var result = tracker.level
         for (index, level) in levels.enumerated() {
-            result = tracker.record(level, at: start.addingTimeInterval(offset + Double(index) * 15), roomForModel: false)
+            result = tracker.record(level, at: start.addingTimeInterval(offset + Double(index) * 15), room: .tight)
         }
         return result
     }
@@ -266,6 +266,37 @@ final class SystemLoadPolicyTests: XCTestCase {
         _ = feed(&tracker, [.busy, .busy], from: 0)
         XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 21), from: 30), .normal,
                        "leaving busy loads nothing, so room does not matter")
+    }
+
+    /// Busy readings during the calm used to pin the room waiver for good: the waiver counts only
+    /// an unbroken run of normal readings, wherever it starts.
+    func test_theRoomBrakeLetsGoAfterFifteenNormalMinutesEvenAfterBusyReadings() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        _ = feedWithoutRoom(&tracker, Array(repeating: .busy, count: 10), from: 30)
+        // Normal from t=180; fifteen minutes later the brake lets go.
+        XCTAssertEqual(feedWithoutRoom(&tracker, Array(repeating: .normal, count: 60), from: 180), .memorySevere)
+        XCTAssertLessThan(feedWithoutRoom(&tracker, [.normal], from: 1_080), .memoryShort)
+    }
+
+    /// From a full memory, the short step loads the smaller model: room for it is enough, even
+    /// when the user's own model would not fit.
+    func test_recoveringToTheShortStepNeedsRoomOnlyForTheSmallerModel() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        let room = SystemLoadModelRoom(needs: SystemLoadModelNeeds(userModelBytes: 6_000, memoryShortBytes: 3_000),
+                                       availableBytes: 4_000)
+        var level = tracker.level
+        for index in 0...20 {
+            level = tracker.record(.memoryShort, at: start.addingTimeInterval(30 + Double(index) * 15), room: room)
+        }
+        XCTAssertEqual(level, .memoryShort)
+        // Normal from here: the user's model does not fit, so the short step holds.
+        var next = level
+        for index in 0...20 {
+            next = tracker.record(.normal, at: start.addingTimeInterval(345 + Double(index) * 15), room: room)
+        }
+        XCTAssertEqual(next, .memoryShort)
     }
 
     func test_resetReturnsToNormal() {

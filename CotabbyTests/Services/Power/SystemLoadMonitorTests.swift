@@ -83,7 +83,9 @@ final class SystemLoadMonitorTests: XCTestCase {
 
     func test_theModelNeedOnlyBrakesRecovery() {
         var need: UInt64 = 6_700_259_616
-        let monitor = keep(SystemLoadMonitor(read: { nil }, modelNeedBytes: { need }))
+        let monitor = keep(SystemLoadMonitor(read: { nil }, modelNeeds: {
+            SystemLoadModelNeeds(userModelBytes: need, memoryShortBytes: need)
+        }))
         let start = Date(timeIntervalSince1970: 1_000_000)
         // Thrashing for 30 s, then a large compressor that has stopped growing, with too little
         // available for the user's model, for six minutes.

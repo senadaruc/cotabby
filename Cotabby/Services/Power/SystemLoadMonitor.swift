@@ -55,11 +55,11 @@ final class SystemLoadMonitor: ObservableObject {
 
     private let read: Reader
     private let sleep: Sleeper
-    /// Bytes the user's selected local model still needs to load on top of what is resident
-    /// (`SystemLoadFallbackPolicy.modelNeedBytes`); read on the main actor for each sample. Settable
+    /// Bytes each level would still load on top of what is resident
+    /// (`SystemLoadFallbackPolicy.modelNeeds`); read on the main actor for each sample. Settable
     /// because `CotabbyAppEnvironment` builds the fallback controller that knows the model sizes
     /// after this monitor, which the controller observes.
-    var modelNeedBytes: @MainActor () -> UInt64
+    var modelNeeds: @MainActor () -> SystemLoadModelNeeds
 
     private var tracker = SystemLoadTracker()
     private var previousSample: SystemLoadSample?
@@ -75,11 +75,11 @@ final class SystemLoadMonitor: ObservableObject {
     init(
         read: @escaping Reader = { SystemLoadReader.read() },
         sleep: @escaping Sleeper = { seconds in try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) },
-        modelNeedBytes: @escaping @MainActor () -> UInt64 = { 0 }
+        modelNeeds: @escaping @MainActor () -> SystemLoadModelNeeds = { .nothing }
     ) {
         self.read = read
         self.sleep = sleep
-        self.modelNeedBytes = modelNeedBytes
+        self.modelNeeds = modelNeeds
     }
 
     /// Starts or stops sampling. Stopping forgets the level and the evidence behind it, so tuning
@@ -159,11 +159,9 @@ final class SystemLoadMonitor: ObservableObject {
         let measurement = SystemLoadMeasurement(current: sample, previous: previousSample)
         previousSample = sample
         let classification = SystemLoadPolicy.classify(measurement)
-        let need = modelNeedBytes()
+        let room = SystemLoadModelRoom(needs: modelNeeds(), availableBytes: measurement.availableBytes)
         let previousLevel = tracker.level
-        let newLevel = tracker.record(
-            classification.level, at: sample.timestamp, roomForModel: need == 0 || measurement.availableBytes >= need
-        )
+        let newLevel = tracker.record(classification.level, at: sample.timestamp, room: room)
         lastMeasurement = measurement
         lastClassification = classification
 

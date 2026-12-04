@@ -51,7 +51,7 @@ final class SystemLoadFallbackController: ObservableObject {
 
     /// What is applied right now.
     @Published private(set) var decision: SystemLoadFallbackDecision = .none
-    /// The inputs of the latest decision. Also read by the load monitor (`modelNeedBytes`) for the
+    /// The inputs of the latest decision. Also read by the load monitor (`modelNeeds`) for the
     /// installed models' sizes, so the files are not measured again on every sample.
     private(set) var lastInput: SystemLoadFallbackPolicy.Input?
 
