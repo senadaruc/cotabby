@@ -2,7 +2,8 @@ import SwiftUI
 
 /// File overview:
 /// The "Performance Tuning" section of the Performance pane: the mode picker, a plain-language line
-/// saying what the tuner is doing right now, and what it has learned about each model.
+/// saying what the tuner is doing right now, one saying how loaded the whole Mac is and what Cotabby
+/// runs because of it, and what it has learned about each model.
 ///
 /// Presentation only. The decisions are made by `PerformanceTuningPolicy` through `PerformanceTuner`,
 /// whose `lastTuning` this view observes; the per-model rows read `ModelPerformanceProfileStore`.
@@ -35,6 +36,18 @@ struct PerformanceTuningSection: View {
                 Text(rightNowLabel)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.trailing)
+            }
+
+            // The system load line follows the level as it changes (the line above follows the
+            // last request), so a model switch is explained even while nobody is typing.
+            if let status = performanceTuner.systemLoadStatus {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Mac load")
+                    Spacer()
+                    Text(status)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
             }
 
             ForEach(learnedModels, id: \.key) { model in
