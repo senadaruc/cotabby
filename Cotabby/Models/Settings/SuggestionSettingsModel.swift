@@ -59,7 +59,13 @@ final class SuggestionSettingsModel: ObservableObject {
     /// change presentation, not the generation request.
     @Published private(set) var ghostFontSizeFloor: Double
     @Published private(set) var ghostFontSizeCeiling: Double
+    /// The engine the user chose, persisted. The Settings and menu pickers show and change this.
     @Published private(set) var selectedEngine: SuggestionEngineKind
+    /// The engine the system-load fallback generates with instead of `selectedEngine` while the
+    /// Mac's memory is full, or nil. Never persisted and never shown as the user's choice: the
+    /// suggestion pipeline reads `effectiveEngine`, so the user's selection returns by itself
+    /// when the override is cleared.
+    @Published private(set) var engineOverride: SuggestionEngineKind?
     @Published private(set) var openAICompatibleBaseURL: String
     @Published private(set) var openAICompatibleModelName: String
     @Published private(set) var openAICompatibleAPIMode: OpenAICompatibleAPIMode
@@ -558,7 +564,9 @@ final class SuggestionSettingsModel: ObservableObject {
             disabledAppBundleIdentifiers: Set(settings.general.disabledAppRules.map(\.bundleIdentifier)),
             suggestInIntegratedTerminals: settings.general.suggestInIntegratedTerminals,
             isLowPowerModeAutoDisableEnabled: settings.general.isLowPowerModeAutoDisableEnabled,
-            selectedEngine: settings.engine.selectedEngine,
+            // The snapshot is the suggestion pipeline's view, so it carries the engine that will
+            // actually answer; `domainSettings` (what is saved) keeps the user's own choice.
+            selectedEngine: engineOverride ?? settings.engine.selectedEngine,
             selectedWordCountPreset: settings.completion.selectedWordCountPreset,
             isUsingCustomWordCountRange: settings.completion.isUsingCustomWordCountRange,
             customWordCountRange: SuggestionWordRange.clamped(
@@ -599,6 +607,27 @@ final class SuggestionSettingsModel: ObservableObject {
         Dictionary(uniqueKeysWithValues: overrides.compactMap { override in
             override.behavior.map { (override.bundleIdentifier, $0) }
         })
+    }
+
+    /// The engine requests actually go to: the system-load override while one is active, else the
+    /// user's choice. The router, the runtime lifecycle and the snapshot read this.
+    var effectiveEngine: SuggestionEngineKind {
+        engineOverride ?? selectedEngine
+    }
+
+    /// `effectiveEngine` as a publisher. Built from the two emitted values rather than by reading
+    /// the properties, because `@Published` emits before the stored value changes.
+    var effectiveEnginePublisher: AnyPublisher<SuggestionEngineKind, Never> {
+        Publishers.CombineLatest($selectedEngine, $engineOverride)
+            .map { selected, override in override ?? selected }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    /// Sets or clears the system-load fallback's engine. Deliberately writes nothing to the store.
+    func setEngineOverride(_ engine: SuggestionEngineKind?) {
+        guard engineOverride != engine else { return }
+        engineOverride = engine
     }
 
     func selectEngine(_ engine: SuggestionEngineKind) {
@@ -1875,7 +1904,8 @@ extension SuggestionSettingsModel: SuggestionSettingsProviding {
             Publishers.CombineLatest4(
                 Publishers.CombineLatest($isGloballyEnabled, $pauseState),
                 $disabledAppRules,
-                $selectedEngine,
+                // The pipeline follows the engine that answers, override included (see `snapshot`).
+                Publishers.CombineLatest($selectedEngine, $engineOverride).map { selected, override in override ?? selected },
                 $selectedWordCountPreset
             ),
             // Group the typo settings into one inner publisher so the presentation slot stays at

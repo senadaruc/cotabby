@@ -28,6 +28,10 @@ final class SuggestionEngineRouter {
     /// The machine's conditions for the Recent Requests entry (battery, thermal); nil leaves those
     /// fields out. Set by `CotabbyAppEnvironment` once the conditions monitor exists.
     var conditionsProvider: @MainActor () -> PerformanceConditions? = { nil }
+    /// Called when Apple Intelligence refuses a request's language or locale. The system-load
+    /// fallback uses it: Apple Intelligence that cannot answer the user's language is no fallback,
+    /// so a full memory then keeps a smaller local model instead. Set by `CotabbyAppEnvironment`.
+    var onAppleLanguageUnsupported: (@MainActor () -> Void)?
     /// Generations running right now, whatever the engine. Background work that competes for the
     /// same GPU (conversation memory's indexing) waits while this is above zero.
     private(set) var generationsInFlight = 0
@@ -72,17 +76,21 @@ final class SuggestionEngineRouter {
     ) async throws -> SuggestionResult {
         generationsInFlight += 1
         defer { generationsInFlight -= 1 }
+        // The effective engine: the user's choice, or Apple Intelligence while the system-load
+        // fallback holds it there because memory is full. Read live, like the choice itself.
+        let engine = suggestionSettings.effectiveEngine
         let metadata: Logger.Metadata = [
             "request_id": .string(request.requestID),
-            "engine": .string(engineMetadataLabel(for: suggestionSettings.selectedEngine))
+            "engine": .string(engineMetadataLabel(for: engine))
         ]
-        switch suggestionSettings.selectedEngine {
+        switch engine {
         case .appleIntelligence:
             CotabbyLogger.suggestion.debug("Routing to Apple Intelligence engine", metadata: metadata)
             do {
                 let result = try await foundationModelEngine.generateSuggestion(for: request, onPartial: onPartial)
                 return finish(result, request: request, engine: .appleIntelligence, modelName: "Apple Intelligence")
             } catch SuggestionClientError.unsupportedLanguageOrLocale(let message) {
+                onAppleLanguageUnsupported?()
                 // The user can turn the fallback off (Engine & Model → Apple Intelligence). Then an
                 // unsupported language simply gets no suggestion, and the local model never loads.
                 guard suggestionSettings.isAppleLanguageFallbackEnabled else {
@@ -235,7 +243,7 @@ final class SuggestionEngineRouter {
     /// no benefit from warming caches the user is not about to hit, and the FM path specifically
     /// allocates a session as a side effect, so we keep that work out of the llama-selected path.
     func prewarm(for request: SuggestionRequest) async {
-        switch suggestionSettings.selectedEngine {
+        switch suggestionSettings.effectiveEngine {
         case .appleIntelligence:
             await foundationModelEngine.prewarm(for: request)
         case .llamaOpenSource:

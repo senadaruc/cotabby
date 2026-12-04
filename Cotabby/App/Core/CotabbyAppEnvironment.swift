@@ -53,6 +53,10 @@ final class CotabbyAppEnvironment {
     let modelProfileStore: ModelPerformanceProfileStore
     let performanceConditionsMonitor: PerformanceConditionsMonitor
     let performanceTuner: PerformanceTuner
+    /// The whole Mac's memory and CPU load (sampled only while tuning is on), and the fallback that
+    /// runs a smaller model or Apple Intelligence while memory is short or full.
+    let systemLoadMonitor: SystemLoadMonitor
+    let systemLoadFallbackController: SystemLoadFallbackController
     let qualityMetricsStore: SuggestionQualityMetricsStore
     let typingHistoryStore: TypingHistoryStore
     /// Conversation memory: the controller owns the engine's lifecycle (on/off, its embedding
@@ -243,9 +247,12 @@ final class CotabbyAppEnvironment {
         // machine conditions it reacts to. Both are cheap until a request asks: the GPU is read at
         // most every few seconds, and only while tuning is on.
         let modelProfileStore = ModelPerformanceProfileStore()
+        // Samples nothing until `startSystemLoadMonitoring` turns it on with the tuning mode.
+        let systemLoadMonitor = SystemLoadMonitor()
         let performanceConditionsMonitor = PerformanceConditionsMonitor(
             powerSourceMonitor: powerSourceMonitor,
-            lowPowerModeMonitor: lowPowerModeMonitor
+            lowPowerModeMonitor: lowPowerModeMonitor,
+            systemLoad: systemLoadMonitor.$level.eraseToAnyPublisher()
         )
         let suggestionInserter = SuggestionInserter(suppressionController: suppressionController)
 
@@ -420,8 +427,10 @@ final class CotabbyAppEnvironment {
                 runtimeManager: runtimeManager,
                 // The local model drafts only when it is the engine the user chose, so answers never
                 // load a model behind an Apple Intelligence, MLX or endpoint user's back.
+                // The effective engine: while memory is full the local model is unloaded and
+                // answers are drafted by Apple Intelligence like suggestions are.
                 hasLocalModel: { [weak runtimeModel, weak suggestionSettings] in
-                    suggestionSettings?.selectedEngine == .llamaOpenSource && runtimeModel?.selectedModelFilename != nil
+                    suggestionSettings?.effectiveEngine == .llamaOpenSource && runtimeModel?.selectedModelFilename != nil
                 },
                 availability: foundationModelAvailabilityService
             ),
@@ -473,7 +482,9 @@ final class CotabbyAppEnvironment {
                     rewriteCredentials?.store(for: service) ?? InMemoryOpenAICompatibleCredentialStore()
                 }
             ),
-            autocompleteEngine: { [weak suggestionSettings] in suggestionSettings?.selectedEngine ?? .llamaOpenSource },
+            // "Same as autocomplete" follows the engine that answers now, so a full memory moves
+            // rewrites to Apple Intelligence with suggestions instead of reloading the local model.
+            autocompleteEngine: { [weak suggestionSettings] in suggestionSettings?.effectiveEngine ?? .llamaOpenSource },
             // "Same as autocomplete" stays on this Mac when autocomplete's endpoint is on another host.
             endpointHostScope: { [weak suggestionSettings] in try? Self.endpointConfiguration(of: suggestionSettings).hostScope },
             preferences: { [weak rewritePreferences] in rewritePreferences?.preferences ?? .defaults }
@@ -739,6 +750,24 @@ final class CotabbyAppEnvironment {
         self.modelProfileStore = modelProfileStore
         self.performanceConditionsMonitor = performanceConditionsMonitor
         self.performanceTuner = performanceTuner
+        self.systemLoadMonitor = systemLoadMonitor
+        let systemLoadFallbackController = SystemLoadFallbackController(
+            inputs: Self.systemLoadFallbackInputs(
+                monitor: systemLoadMonitor, settings: suggestionSettings, runtimeModel: runtimeModel,
+                availability: foundationModelAvailabilityService
+            ),
+            targets: Self.systemLoadFallbackTargets(
+                settings: suggestionSettings, runtimeModel: runtimeModel, memoryController: memoryController,
+                tuner: performanceTuner
+            )
+        )
+        systemLoadMonitor.modelNeedBytes = Self.modelNeedBytes(
+            controller: systemLoadFallbackController, runtimeModel: runtimeModel
+        )
+        self.systemLoadFallbackController = systemLoadFallbackController
+        router.onAppleLanguageUnsupported = { [weak systemLoadFallbackController] in
+            systemLoadFallbackController?.noteAppleLanguageUnsupported()
+        }
         self.translationPreferences = translationPreferences
         self.translationCoordinator = translationCoordinator
         self.answerCoordinator = answerCoordinator
@@ -862,6 +891,82 @@ final class CotabbyAppEnvironment {
                     availability: self.foundationModelAvailabilityService
                 )
             }
+            .store(in: &cancellables)
+    }
+
+    /// The system-load fallback's inputs as one publisher. Each value is taken as `@Published`
+    /// emits it, because the property itself still holds the old value during the emission. Model
+    /// sizes are measured once per model-list change, not per decision or sample.
+    private static func systemLoadFallbackInputs(
+        monitor: SystemLoadMonitor,
+        settings: SuggestionSettingsModel,
+        runtimeModel: RuntimeBootstrapModel,
+        availability: FoundationModelAvailabilityService
+    ) -> AnyPublisher<SystemLoadFallbackPolicy.Input, Never> {
+        let installed = runtimeModel.$availableModels
+            .removeDuplicates()
+            .map { SystemLoadFallbackController.installedModels(from: $0) }
+        return Publishers.CombineLatest4(
+            monitor.$level,
+            settings.$performanceTuningMode,
+            settings.$selectedEngine,
+            Publishers.CombineLatest3(runtimeModel.$selectedModelFilename, installed, availability.$state.map(\.isAvailable))
+        )
+        .map { level, mode, engine, rest in
+            SystemLoadFallbackPolicy.Input(
+                level: level, mode: mode, selectedEngine: engine, selectedModelFilename: rest.0,
+                installedModels: rest.1, isAppleIntelligenceAvailable: rest.2
+            )
+        }
+        .eraseToAnyPublisher()
+    }
+
+    /// The fallback's three override entry points, and the tuner as the home of its status line.
+    /// Each entry point is effective-only: none writes a saved setting.
+    private static func systemLoadFallbackTargets(
+        settings: SuggestionSettingsModel,
+        runtimeModel: RuntimeBootstrapModel,
+        memoryController: MemoryEngineController,
+        tuner: PerformanceTuner
+    ) -> SystemLoadFallbackController.Targets {
+        SystemLoadFallbackController.Targets(
+            setEngineOverride: { [weak settings] engine in settings?.setEngineOverride(engine) },
+            applyRuntime: { [weak runtimeModel] model, suspendReason in
+                runtimeModel?.applySystemLoadOverride(modelFilename: model, suspendReason: suspendReason)
+            },
+            setMemorySuspension: { [weak memoryController] reason in
+                if let reason { memoryController?.suspend(reason: reason) } else { memoryController?.resume() }
+            },
+            publishStatus: { [weak tuner] status, reason in tuner?.setSystemLoad(status: status, reason: reason) }
+        )
+    }
+
+    /// What the load monitor compares available memory against: the bytes the user's model still
+    /// needs on top of the one loaded now (none while the runtime is not ready). The sizes come from
+    /// the fallback's latest inputs, so files are not measured again on each sample.
+    private static func modelNeedBytes(
+        controller: SystemLoadFallbackController,
+        runtimeModel: RuntimeBootstrapModel
+    ) -> @MainActor () -> UInt64 {
+        { [weak controller, weak runtimeModel] in
+            guard let input = controller?.lastInput, let runtimeModel else { return 0 }
+            let resident: String?
+            if case .ready = runtimeModel.state { resident = runtimeModel.effectiveModelFilename } else { resident = nil }
+            return SystemLoadFallbackPolicy.modelNeedBytes(
+                selectedEngine: input.selectedEngine, selectedModelFilename: input.selectedModelFilename,
+                residentModelFilename: resident, installedModels: input.installedModels
+            )
+        }
+    }
+
+    /// Turns load sampling on whenever tuning is on and off whenever it is off, so a user with tuning
+    /// off pays no syscall at all. Called by `AppDelegate` at launch (never in the XCTest host, so
+    /// tests do not sample the machine running them).
+    func startSystemLoadMonitoring() {
+        suggestionSettings.$performanceTuningMode
+            .map { $0 != .off }
+            .removeDuplicates()
+            .sink { [weak systemLoadMonitor] active in systemLoadMonitor?.setActive(active) }
             .store(in: &cancellables)
     }
 

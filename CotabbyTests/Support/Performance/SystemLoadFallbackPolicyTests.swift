@@ -5,6 +5,7 @@ import XCTest
 /// tuning mode reacts to, the smaller model it picks, when it moves to Apple Intelligence, and what
 /// it does when Apple Intelligence is not there. Nothing here writes settings; the decision is an
 /// effective override that disappears when the level does.
+@MainActor
 final class SystemLoadFallbackPolicyTests: XCTestCase {
     private typealias Installed = SystemLoadFallbackPolicy.InstalledModel
 
@@ -136,6 +137,23 @@ final class SystemLoadFallbackPolicyTests: XCTestCase {
             XCTAssertTrue(decision.suspendsMemoryEngine, "\(engine)")
             XCTAssertEqual(decision.reason, "Memory is full: local models unloaded", "\(engine)")
         }
+    }
+
+    // MARK: - Model need
+
+    func test_modelNeedIsWhatTheSelectedModelAddsToWhatIsResident() {
+        let big = "gemma-4-E4B-UD-Q5_K_XL.gguf", small = "gemma-4-E2B-i1-Q4_K_M.gguf"
+        func need(_ engine: SuggestionEngineKind = .llamaOpenSource, selected: String? = big, resident: String?) -> UInt64 {
+            SystemLoadFallbackPolicy.modelNeedBytes(
+                selectedEngine: engine, selectedModelFilename: selected, residentModelFilename: resident, installedModels: installed
+            )
+        }
+        XCTAssertEqual(need(resident: nil), 6_700_259_616, "nothing loaded: the whole model")
+        XCTAssertEqual(need(resident: small), 6_700_259_616 - 3_467_429_152, "on the smaller model: the difference")
+        XCTAssertEqual(need(resident: big), 0, "already loaded")
+        XCTAssertEqual(need(selected: small, resident: big), 0, "never negative")
+        XCTAssertEqual(need(.appleIntelligence, resident: nil), 0, "no local model in use")
+        XCTAssertEqual(need(selected: "missing.gguf", resident: nil), 0, "unknown size")
     }
 
     // MARK: - Status line

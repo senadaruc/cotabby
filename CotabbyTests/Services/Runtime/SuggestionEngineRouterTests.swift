@@ -291,6 +291,36 @@ final class SuggestionEngineRouterRoutingTests: XCTestCase {
         XCTAssertEqual(rig.metrics.entries.first?.modelName, "test-model.gguf")
     }
 
+    func test_unsupportedLocale_tellsTheSystemLoadFallback() async throws {
+        let rig = makeRig(engine: .appleIntelligence)
+        var refusals = 0
+        rig.router.onAppleLanguageUnsupported = { refusals += 1 }
+        rig.foundation.script = { _ in
+            throw SuggestionClientError.unsupportedLanguageOrLocale("Locale not supported.")
+        }
+
+        _ = try await rig.router.generateSuggestion(for: CotabbyTestFixtures.suggestionRequest())
+
+        XCTAssertEqual(refusals, 1, "a full memory routed to Apple Intelligence must learn it cannot serve")
+    }
+
+    func test_engineOverrideRoutesWithoutChangingTheSavedEngine() async throws {
+        let rig = makeRig(engine: .llamaOpenSource)
+        rig.settings.setEngineOverride(.appleIntelligence)
+
+        _ = try await rig.router.generateSuggestion(for: CotabbyTestFixtures.suggestionRequest())
+
+        XCTAssertEqual(rig.foundation.requests.count, 1)
+        XCTAssertTrue(rig.llama.requests.isEmpty)
+        XCTAssertEqual(rig.settings.selectedEngine, .llamaOpenSource, "the override is never saved")
+        XCTAssertEqual(rig.settings.effectiveEngine, .appleIntelligence)
+        XCTAssertEqual(rig.settings.snapshot.selectedEngine, .appleIntelligence, "the pipeline builds Apple-shaped requests")
+        XCTAssertEqual(rig.settings.domainSettings.engine.selectedEngine, .llamaOpenSource)
+
+        rig.settings.setEngineOverride(nil)
+        XCTAssertEqual(rig.settings.effectiveEngine, .llamaOpenSource)
+    }
+
     func test_unsupportedLocale_withFallbackOff_returnsNoSuggestionAndSkipsTheLocalModel() async throws {
         let rig = makeRig(engine: .appleIntelligence)
         rig.settings.setAppleLanguageFallbackEnabled(false)

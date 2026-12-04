@@ -127,6 +127,24 @@ enum SystemLoadFallbackPolicy {
             .min { $0.sizeBytes < $1.sizeBytes }
     }
 
+    /// Bytes the user's selected local model still needs to load on top of the model the runtime
+    /// holds now (`resident`, nil when nothing is loaded). Zero when the engine is not the local
+    /// model, the selection is unknown, or it is already resident. This is what keeps a tight Mac
+    /// from stepping back up to a model it cannot hold: `SystemLoadPolicy.classify` reads memory as
+    /// short while less than this is available.
+    static func modelNeedBytes(
+        selectedEngine: SuggestionEngineKind,
+        selectedModelFilename: String?,
+        residentModelFilename: String?,
+        installedModels: [InstalledModel]
+    ) -> UInt64 {
+        guard selectedEngine == .llamaOpenSource,
+              let selected = installedModels.first(where: { $0.filename == selectedModelFilename })
+        else { return 0 }
+        let resident = installedModels.first { $0.filename == residentModelFilename }?.sizeBytes ?? 0
+        return selected.sizeBytes > resident ? selected.sizeBytes - resident : 0
+    }
+
     static func isCompletionModel(_ filename: String) -> Bool {
         let name = filename.lowercased()
         return !name.contains("embed") && !name.contains("rerank")

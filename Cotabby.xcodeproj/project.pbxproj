@@ -172,6 +172,7 @@
 		19F4F3A2D932165E582C7B8D /* MemoryLatencyStatsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1E592189C5F0C23FEC09A54 /* MemoryLatencyStatsTests.swift */; };
 		19F8E26CC7BE7D7B3BBE5880 /* SelectionTranslationStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BFDD4486AFA739B067E1055 /* SelectionTranslationStripView.swift */; };
 		1A0EEE893EA683AE79EA76C3 /* WordPrefixIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6428AF104998876A60AC602C /* WordPrefixIndex.swift */; };
+		1A31842D01267A88A484EF8E /* SystemLoadFallbackControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23499798126EF72E6427FD78 /* SystemLoadFallbackControllerTests.swift */; };
 		1A37974C9BF93847E50E5E0B /* RewritePreferencesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 498829F6214835DEA156110B /* RewritePreferencesStore.swift */; };
 		1A4A2FCA8F08258A8A70A057 /* LGPL-3.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7513810E78F3C94FE972EB07 /* LGPL-3.0.txt */; };
 		1A789303EB793105611E31AF /* MLXServerDesireResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27049BD6A6B9E46DE07E01C8 /* MLXServerDesireResolverTests.swift */; };
@@ -577,6 +578,7 @@
 		5FA377F90142B8FC53FD9F61 /* OllamaPreloadWorkControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 338EE4D92F8BE01CF43FE876 /* OllamaPreloadWorkControllerTests.swift */; };
 		5FACCF66D0D46ABCE3668EE2 /* InkCaretAnalyzerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3153FB925190B70E0502C43D /* InkCaretAnalyzerTests.swift */; };
 		6004FCACD5F5F27FA3319B76 /* KeyCodeLabelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97F14FC0E8E0A5D23FA2F54C /* KeyCodeLabelsTests.swift */; };
+		6026EEFFA557E3BDB58F3198 /* SystemLoadFallbackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8155FA0634FDBD6E5590742 /* SystemLoadFallbackController.swift */; };
 		6032326D23A69D660BCF6E88 /* RewritePaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 706416F9D6E38DA0A7B5335B /* RewritePaneView.swift */; };
 		604D3D3F1D8966C6A976746C /* EngineAndModelPaneView+Actions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61DFA08E857DB36A7876FFEA /* EngineAndModelPaneView+Actions.swift */; };
 		60553888D106A7BEE57BA29B /* ConversationScopeResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 239F7F8DAD1C39CDC04963D7 /* ConversationScopeResolver.swift */; };
@@ -1180,6 +1182,7 @@
 		C8434622BFCE324E7044E581 /* TickMarkSlider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BB42779285A1BA40B7848C8 /* TickMarkSlider.swift */; };
 		C8682DF05F0B3C3950FB64B1 /* SystemMetricsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B966EA885CB107161FC3006 /* SystemMetricsStore.swift */; };
 		C87160233BABEDB2260794C7 /* FolderEventFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07FC83B632B48C14A88B3A75 /* FolderEventFilterTests.swift */; };
+		C8786B61E441D37974C2DF5B /* SystemLoadFallbackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8155FA0634FDBD6E5590742 /* SystemLoadFallbackController.swift */; };
 		C8A3B724BB54A1209583B78B /* VisualContextStartCoalescer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEF8F1A40EAA82773C07F8B9 /* VisualContextStartCoalescer.swift */; };
 		C8A48355F3821EBD3D964749 /* SignOffCueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F19230243E3B5DE5A76244C /* SignOffCueTests.swift */; };
 		C8A90B93D5BD4B7CFF175670 /* FewShotTranslationPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F20E1AB04686FB097239D77 /* FewShotTranslationPrompt.swift */; };
@@ -1658,6 +1661,7 @@
 		225D56594DCCBEAE2BD25E8D /* phrase-prediction-1337.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "phrase-prediction-1337.json"; sourceTree = "<group>"; };
 		2289DB842350106360F00DB9 /* MLXServerManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXServerManagerTests.swift; sourceTree = "<group>"; };
 		22FA75F9AD318B9084B23ECF /* PostExhaustionAcceptanceState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostExhaustionAcceptanceState.swift; sourceTree = "<group>"; };
+		23499798126EF72E6427FD78 /* SystemLoadFallbackControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemLoadFallbackControllerTests.swift; sourceTree = "<group>"; };
 		239F7F8DAD1C39CDC04963D7 /* ConversationScopeResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationScopeResolver.swift; sourceTree = "<group>"; };
 		23F5592DAB0E3E0B8F88A52E /* MemoryPlaygroundSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryPlaygroundSection.swift; sourceTree = "<group>"; };
 		2471F967A05EB4C8BF7CD242 /* SuggestionCoordinatorRigTestCase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCoordinatorRigTestCase.swift; sourceTree = "<group>"; };
@@ -2315,6 +2319,7 @@
 		D71686BC29B7E0FACFF0B19C /* SpellingLanguageResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpellingLanguageResolverTests.swift; sourceTree = "<group>"; };
 		D72CC98CFDA795F8210198E8 /* RuntimeBootstrapModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeBootstrapModelTests.swift; sourceTree = "<group>"; };
 		D7D4474EDEFC1B871DD08405 /* MemoryEngineController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryEngineController.swift; sourceTree = "<group>"; };
+		D8155FA0634FDBD6E5590742 /* SystemLoadFallbackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemLoadFallbackController.swift; sourceTree = "<group>"; };
 		D841ADCE3832A39042F21A9F /* CurrencyEvaluatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CurrencyEvaluatorTests.swift; sourceTree = "<group>"; };
 		D84A5FB8D9F0333B0B8E9C5F /* SuggestionCoordinatorTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionCoordinatorTestSupport.swift; sourceTree = "<group>"; };
 		D86D5157D7E3F4447D2DE7F7 /* CaretAdvanceSampleStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaretAdvanceSampleStore.swift; sourceTree = "<group>"; };
@@ -3035,6 +3040,7 @@
 			isa = PBXGroup;
 			children = (
 				0B92CA243335847F37F43E09 /* PerformanceTunerTests.swift */,
+				23499798126EF72E6427FD78 /* SystemLoadFallbackControllerTests.swift */,
 			);
 			path = Performance;
 			sourceTree = "<group>";
@@ -3806,6 +3812,7 @@
 			isa = PBXGroup;
 			children = (
 				7F9EB9DC4E92B203B3125794 /* PerformanceTuner.swift */,
+				D8155FA0634FDBD6E5590742 /* SystemLoadFallbackController.swift */,
 			);
 			path = Performance;
 			sourceTree = "<group>";
@@ -5850,6 +5857,7 @@
 				C8B5E45A6F45B307C067CF61 /* SurfaceContextComposer.swift in Sources */,
 				C526BC1F5D44376F25E48D8F /* SymSpell.swift in Sources */,
 				0A08A88B773845EF9A27DF0F /* SymSpellCorrector.swift in Sources */,
+				6026EEFFA557E3BDB58F3198 /* SystemLoadFallbackController.swift in Sources */,
 				006A56A57932ABDB72A73BA5 /* SystemLoadFallbackPolicy.swift in Sources */,
 				F848A5E436933BBDECC1EC03 /* SystemLoadMonitor.swift in Sources */,
 				C478E4A155B4CE1E31879BE1 /* SystemLoadPolicy.swift in Sources */,
@@ -6375,6 +6383,7 @@
 				ED5E57512F532DDA48DF3360 /* SurfaceContextComposer.swift in Sources */,
 				11C548C2B50D9B27BD1B7293 /* SymSpell.swift in Sources */,
 				D2B271E0FAE4F65FC2287930 /* SymSpellCorrector.swift in Sources */,
+				C8786B61E441D37974C2DF5B /* SystemLoadFallbackController.swift in Sources */,
 				F5BDAFEDC065EAD8550BA6B0 /* SystemLoadFallbackPolicy.swift in Sources */,
 				FA6E72861DB427BAF5482403 /* SystemLoadMonitor.swift in Sources */,
 				1C2B81F0D51452E0DAC5A151 /* SystemLoadPolicy.swift in Sources */,
@@ -6787,6 +6796,7 @@
 				15D7C2CFE930F62B88F07EA7 /* SymSpellCorrectorTests.swift in Sources */,
 				19284043DCEDC562269991EE /* SymSpellTests.swift in Sources */,
 				833A5A25C0F5B0E9A46DA04D /* SyntheticReplacePlannerTests.swift in Sources */,
+				1A31842D01267A88A484EF8E /* SystemLoadFallbackControllerTests.swift in Sources */,
 				5B05785AAFF58ADE343B5DB7 /* SystemLoadFallbackPolicyTests.swift in Sources */,
 				5A46647C74B913CE2BF67F6F /* SystemLoadFixtures.swift in Sources */,
 				ACDFE17B3D8D2FCC7988F2B9 /* SystemLoadMonitorTests.swift in Sources */,

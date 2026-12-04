@@ -90,13 +90,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         // The fallback switches decide whether the local model stays loaded under Apple Intelligence,
-        // so they re-evaluate the runtime just like an engine change does.
-        Publishers.CombineLatest3(
-            suggestionSettings.$selectedEngine.removeDuplicates(),
+        // so they re-evaluate the runtime just like an engine change does. The engine is the
+        // effective one (the system-load fallback can hold it on Apple Intelligence while memory is
+        // full), and lifting the fallback's load suspension is what starts the local model again.
+        Publishers.CombineLatest4(
+            suggestionSettings.effectiveEnginePublisher,
             suggestionSettings.$isAppleLanguageFallbackEnabled.removeDuplicates(),
-            suggestionSettings.$keepsFallbackModelLoaded.removeDuplicates()
+            suggestionSettings.$keepsFallbackModelLoaded.removeDuplicates(),
+            runtimeModel.$loadSuspensionReason.map { $0 != nil }.removeDuplicates()
         )
             .dropFirst()
+            // `@Published` emits before the property changes, and the handler reads the live
+            // properties (the engine, the suspension). Hopping to the next main-queue turn lets the
+            // change land first; it also lets the system-load fallback finish applying a transition
+            // (engine, memory, runtime, all in one turn) before the runtime is started or stopped.
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.startRuntimeIfPreferredEngineRequiresIt()
             }
@@ -180,7 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "Cotabby \(version) (build \(build)) launching on macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
         )
         applyLaunchAtLoginDefaultIfNeeded()
-        startRuntimeIfPreferredEngineRequiresIt()
+        // The local model (gigabytes) and memory's embedding model load only once the load monitor
+        // has a first verdict, so a Mac that is already out of memory at login never maps a model
+        // it would unload seconds later. A healthy Mac answers on the first reading; a tight one
+        // within the few-second launch burst; with tuning off there is nothing to wait for.
+        environment.startSystemLoadMonitoring()
+        Task { [weak self] in
+            await self?.environment.systemLoadMonitor.waitForLaunchVerdict()
+            guard let self else { return }
+            self.startRuntimeIfPreferredEngineRequiresIt()
+            // Brings memory up only if the user switched Memory on; a no-op otherwise.
+            self.environment.memoryController.startIfEnabled()
+        }
         environment.startMLXEngine()
         focusModel.start()
         inputMonitor.start()
@@ -191,8 +210,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         environment.answerCoordinator.start()
         environment.selectionRewriteCoordinator.start()
         environment.selectionTranslationCoordinator.start()
-        // Brings memory up only if the user switched Memory on; a no-op otherwise.
-        environment.memoryController.startIfEnabled()
         welcomeCoordinator.presentIfNeeded()
         welcomeCoordinator.presentPermissionReminderIfNeeded()
         didStartServices = true
@@ -410,7 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Warm the local runtime only when the user is actually on a local engine path.
     /// This avoids noisy startup failures and wasted work for Apple Intelligence users.
     private func startRuntimeIfPreferredEngineRequiresIt() {
-        switch suggestionSettings.selectedEngine {
+        // While memory is full the system-load fallback has already unloaded the runtime and
+        // refuses loads; neither starting nor stopping it again here would change anything.
+        guard runtimeModel.loadSuspensionReason == nil else { return }
+        switch suggestionSettings.effectiveEngine {
         case .llamaOpenSource:
             runtimeModel.startIfNeeded()
         case .appleIntelligence

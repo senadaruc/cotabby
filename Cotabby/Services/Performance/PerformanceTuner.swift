@@ -18,6 +18,14 @@ final class PerformanceTuner: ObservableObject {
     @Published private(set) var lastTuning: PerformanceTuning = .unchanged
     /// The model key `lastTuning` was made for.
     @Published private(set) var lastModelKey: String?
+    /// The Performance pane's line on the whole Mac's load ("Mac is busy", "Memory is full: using
+    /// Apple Intelligence"), or nil while tuning is off. Kept current by
+    /// `SystemLoadFallbackController` as the level changes, not per request, so the pane shows it
+    /// even while nobody is typing.
+    @Published private(set) var systemLoadStatus: String?
+    /// The fallback's reason, named among the tuning reasons in place of the generic memory
+    /// pressure; nil when nothing is overridden.
+    private var systemLoadReason: String?
 
     private let suggestionSettings: SuggestionSettingsModel
     private let conditionsMonitor: PerformanceConditionsMonitor
@@ -56,7 +64,8 @@ final class PerformanceTuner: ObservableObject {
             profile: profileStore.profile(for: modelKey),
             userRange: userRange,
             tokensPerWord: LanguageCatalog.effectiveTokensPerWord(for: settings.responseLanguages),
-            previousHighWords: modelKey.flatMap { previousHighWords[$0] }
+            previousHighWords: modelKey.flatMap { previousHighWords[$0] },
+            systemLoadReason: systemLoadReason
         )
         let tuning = PerformanceTuningPolicy.tuning(input)
         if let modelKey {
@@ -64,6 +73,12 @@ final class PerformanceTuner: ObservableObject {
         }
         publish(tuning, modelKey: modelKey)
         return tuning
+    }
+
+    /// Records the system-load status line and fallback reason (`SystemLoadFallbackController`).
+    func setSystemLoad(status: String?, reason: String?) {
+        systemLoadReason = reason
+        if systemLoadStatus != status { systemLoadStatus = status }
     }
 
     /// The learned profile for the Performance pane's table, keyed like the store.
