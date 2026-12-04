@@ -133,6 +133,56 @@ final class PerformanceTuningPolicyTests: XCTestCase {
         XCTAssertTrue(hot.reasons.contains("Mac is very hot"))
     }
 
+    // MARK: - System load
+
+    private func loaded(_ level: SystemLoadLevel) -> PerformanceConditions {
+        var conditions = PerformanceConditions.unconstrained
+        conditions.systemLoad = level
+        return conditions
+    }
+
+    func test_systemLoadNamesOnePressurePerStep() {
+        XCTAssertEqual(loaded(.normal).pressures, [])
+        XCTAssertEqual(loaded(.busy).pressures, [.systemBusy])
+        XCTAssertEqual(loaded(.memoryShort).pressures, [.memoryShort])
+        XCTAssertEqual(loaded(.memorySevere).pressures, [.memoryFull])
+    }
+
+    func test_aBusyMacGetsTheHoldBackInBalanced() {
+        let tuning = PerformanceTuningPolicy.tuning(input(conditions: loaded(.busy)))
+        XCTAssertTrue(tuning.isHoldingBack)
+        XCTAssertEqual(tuning.debounceFloorMilliseconds, PerformanceTuningPolicy.pressuredDebounceFloorMs)
+        XCTAssertFalse(tuning.allowsVisualContext)
+        XCTAssertFalse(tuning.allowsPredictAhead)
+        XCTAssertFalse(tuning.allowsMemoryRetrieval)
+        XCTAssertEqual(tuning.reasons.first, "Mac is busy")
+        XCTAssertEqual(tuning.targetLatencyMs, PerformanceTuningPolicy.pressuredTargetMs, "a shorter fit")
+    }
+
+    func test_memoryStepsUseTheFallbackReasonWhenThereIsOne() {
+        var shortInput = input(conditions: loaded(.memoryShort))
+        XCTAssertEqual(PerformanceTuningPolicy.tuning(shortInput).reasons.first, "Memory is short")
+        shortInput.systemLoadReason = "Memory is short: using a smaller model (gemma-4-E2B-i1-Q4_K_M)"
+        XCTAssertEqual(PerformanceTuningPolicy.tuning(shortInput).reasons.first, shortInput.systemLoadReason)
+
+        var fullInput = input(mode: .batterySaver, conditions: loaded(.memorySevere))
+        fullInput.systemLoadReason = "Memory is full: using Apple Intelligence"
+        XCTAssertEqual(PerformanceTuningPolicy.tuning(fullInput).reasons.first, "Memory is full: using Apple Intelligence")
+    }
+
+    func test_maxQualityHoldsBackOnlyWhenMemoryIsFull() {
+        XCTAssertFalse(PerformanceTuningPolicy.tuning(input(mode: .maxQuality, conditions: loaded(.busy))).isHoldingBack)
+        XCTAssertFalse(PerformanceTuningPolicy.tuning(input(mode: .maxQuality, conditions: loaded(.memoryShort))).isHoldingBack)
+        let full = PerformanceTuningPolicy.tuning(input(mode: .maxQuality, conditions: loaded(.memorySevere)))
+        XCTAssertTrue(full.isHoldingBack)
+        XCTAssertFalse(full.allowsMemoryRetrieval)
+        XCTAssertEqual(full.reasons.first, "Memory is full")
+    }
+
+    func test_offIgnoresSystemLoad() {
+        XCTAssertEqual(PerformanceTuningPolicy.tuning(input(mode: .off, conditions: loaded(.memorySevere))), .unchanged)
+    }
+
     // MARK: - Acceptance cap
 
     private func profile(shownAndAccepted: [(shown: Int, accepted: Int)]) -> ModelPerformanceProfile {

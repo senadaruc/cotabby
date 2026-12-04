@@ -49,6 +49,10 @@ enum PerformanceTuningPolicy {
         var tokensPerWord: Double
         /// The upper bound applied to this model last time, for hysteresis; nil when none was.
         var previousHighWords: Int?
+        /// The system-load fallback's plain-language reason ("Memory is short: using a smaller
+        /// model (…)"), named in place of the generic memory pressure; nil when nothing is
+        /// overridden.
+        var systemLoadReason: String?
     }
 
     /// End-to-end targets the length is fitted to. Plugged in, a suggestion should land within a
@@ -77,7 +81,10 @@ enum PerformanceTuningPolicy {
         case .off: isPressured = false
         case .balanced: isPressured = !pressures.isEmpty
         case .batterySaver: isPressured = true
-        case .maxQuality: isPressured = input.conditions.thermal == .critical
+        case .maxQuality:
+            // Max Quality keeps its promise until there is no choice: a critically hot Mac, or a
+            // memory so full that the local models had to go anyway.
+            isPressured = input.conditions.thermal == .critical || input.conditions.systemLoad == .memorySevere
         }
 
         var tuning = PerformanceTuning()
@@ -189,6 +196,9 @@ enum PerformanceTuningPolicy {
             case .gpuContended:
                 let busy = Int((input.conditions.deviceGPUBusyPercent ?? 0).rounded())
                 return "GPU busy (\(busy)%)"
+            case .systemBusy: return "Mac is busy"
+            case .memoryShort: return input.systemLoadReason ?? "Memory is short"
+            case .memoryFull: return input.systemLoadReason ?? "Memory is full"
             }
         }
     }

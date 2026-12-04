@@ -3,8 +3,9 @@ import Foundation
 /// File overview:
 /// The machine conditions the performance tuner reacts to, as one plain value.
 ///
-/// Why its own type: the signals come from four different places (the power source, Low Power
-/// Mode, the thermal state, and the GPU's own statistics), each with its own notification shape.
+/// Why its own type: the signals come from five different places (the power source, Low Power
+/// Mode, the thermal state, the GPU's own statistics, and the whole Mac's memory and CPU load from
+/// `SystemLoadMonitor`), each with its own notification shape.
 /// `PerformanceConditionsMonitor` gathers them; everything downstream, the tuning policy, the logs
 /// and the Performance pane, reads this one value, so they can never disagree about why Cotabby is
 /// holding back.
@@ -36,6 +37,12 @@ struct PerformanceConditions: Equatable, Sendable {
         case lowPowerMode
         case hot
         case gpuContended
+        /// The rest of the Mac saturates the CPU or is tightening memory (`SystemLoadLevel.busy`).
+        case systemBusy
+        /// Memory is short enough that a smaller local model runs (`SystemLoadLevel.memoryShort`).
+        case memoryShort
+        /// Memory is full: local models are unloaded (`SystemLoadLevel.memorySevere`).
+        case memoryFull
     }
 
     var isOnBattery: Bool
@@ -43,6 +50,10 @@ struct PerformanceConditions: Equatable, Sendable {
     var thermal: ThermalLevel
     /// The whole GPU's busy share across every app (0-100), or nil when it was not read.
     var deviceGPUBusyPercent: Double?
+    /// How hard the rest of the Mac pushes on memory and CPU, from `SystemLoadMonitor` (normal
+    /// while tuning is off, because nothing is sampled then). One level, not one pressure per
+    /// signal: the steps are cumulative, and the pane names the heaviest.
+    var systemLoad: SystemLoadLevel = .normal
 
     /// Plugged in, cool, and an idle GPU: nothing to react to.
     static let unconstrained = PerformanceConditions(
@@ -55,6 +66,14 @@ struct PerformanceConditions: Equatable, Sendable {
 
     var pressures: [Pressure] {
         var result: [Pressure] = []
+        // The system load comes first: when memory is full it is why the engine changed, the
+        // most consequential thing the pane has to explain.
+        switch systemLoad {
+        case .normal: break
+        case .busy: result.append(.systemBusy)
+        case .memoryShort: result.append(.memoryShort)
+        case .memorySevere: result.append(.memoryFull)
+        }
         if isOnBattery { result.append(.battery) }
         if isLowPowerMode { result.append(.lowPowerMode) }
         if thermal == .serious || thermal == .critical { result.append(.hot) }
