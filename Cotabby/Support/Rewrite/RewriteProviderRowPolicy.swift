@@ -9,17 +9,26 @@ nonisolated enum RewriteProviderRowPolicy {
     /// "Same as autocomplete" names the engine it follows, or, when `sameAsAutocompleteStaysOnDevice`
     /// (autocomplete's endpoint is on another host), that it keeps rewrites on this Mac. An engine
     /// row whose provider cannot run right now says so.
+    ///
+    /// `autocompleteEngineLabel` is the engine answering now (the effective engine). When the
+    /// system-load fallback has put it in for the user's own while memory is full
+    /// (`autocompleteEngineIsMemoryStandIn`), the row says so, so it never names an engine that is
+    /// not the one rewrites will use.
     static func title(
         for kind: RewriteProviderKind,
         autocompleteEngineLabel: String,
+        autocompleteEngineIsMemoryStandIn: Bool = false,
         sameAsAutocompleteStaysOnDevice: Bool = false,
         isAvailable: Bool
     ) -> String {
         let label: String
         switch kind {
         case .sameAsAutocomplete:
-            return sameAsAutocompleteStaysOnDevice
-                ? "Same as autocomplete (on this Mac: your endpoint is not local)"
+            if sameAsAutocompleteStaysOnDevice {
+                return "Same as autocomplete (on this Mac: your endpoint is not local)"
+            }
+            return autocompleteEngineIsMemoryStandIn
+                ? "Same as autocomplete (\(autocompleteEngineLabel) while memory is full)"
                 : "Same as autocomplete (\(autocompleteEngineLabel))"
         case .api: return "API model"
         case .appleIntelligence: label = "Apple Intelligence"

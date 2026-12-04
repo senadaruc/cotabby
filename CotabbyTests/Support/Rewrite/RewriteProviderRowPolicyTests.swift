@@ -14,6 +14,15 @@ final class RewriteProviderRowPolicyTests: XCTestCase {
             "the default row is never marked; its reason shows under the picker")
     }
 
+    func test_sameAsAutocompleteNamesTheStandInWhileMemoryIsFull() {
+        // Rewrites follow the engine that answers now; while the system-load fallback has
+        // autocomplete on Apple Intelligence, the row says so and why, not the saved engine.
+        XCTAssertEqual(
+            RewriteProviderRowPolicy.title(for: .sameAsAutocomplete, autocompleteEngineLabel: "Apple Intelligence",
+                                           autocompleteEngineIsMemoryStandIn: true, isAvailable: true),
+            "Same as autocomplete (Apple Intelligence while memory is full)")
+    }
+
     func test_sameAsAutocompleteSaysWhenItKeepsRewritesOnThisMac() {
         XCTAssertEqual(
             RewriteProviderRowPolicy.title(for: .sameAsAutocomplete, autocompleteEngineLabel: "Local Endpoint",

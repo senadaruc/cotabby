@@ -163,7 +163,10 @@ struct RewritePaneView: View {
     private func rowTitle(_ kind: RewriteProviderKind) -> String {
         RewriteProviderRowPolicy.title(
             for: kind,
-            autocompleteEngineLabel: suggestionSettings.selectedEngine.displayLabel,
+            // The engine answering now, which is the one rewrites follow (the system-load fallback
+            // can stand Apple Intelligence in for the saved engine while memory is full).
+            autocompleteEngineLabel: suggestionSettings.effectiveEngine.displayLabel,
+            autocompleteEngineIsMemoryStandIn: suggestionSettings.engineOverride != nil,
             sameAsAutocompleteStaysOnDevice: engine.sameAsAutocompleteStaysOnDevice,
             isAvailable: engine.provider(for: kind).isAvailable
         )
