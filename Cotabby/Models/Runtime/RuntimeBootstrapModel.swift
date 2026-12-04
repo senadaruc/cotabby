@@ -114,6 +114,9 @@ final class RuntimeBootstrapModel: ObservableObject {
                 if self.runtimeTaskGeneration == generation { self.runtimeTask = nil }
             }
 
+            // Stopped before it got to run (a model choice or a suspension overtook it): starting
+            // the load now would map the previous model beside the one that replaced it.
+            guard !Task.isCancelled else { return }
             do {
                 try await self.runtimeManager.prepare()
             } catch {
@@ -133,7 +136,8 @@ final class RuntimeBootstrapModel: ObservableObject {
             return
         }
 
-        guard runtimeTask == nil else {
+        // Already starting this very model: nothing to change.
+        if selectedModelFilename == filename, runtimeTask != nil {
             return
         }
 
@@ -146,6 +150,14 @@ final class RuntimeBootstrapModel: ObservableObject {
         if modelOverrideFilename != nil || loadSuspensionReason != nil {
             runtimeManager.configureSelectedModel(filename: effectiveModelFilename)
             return
+        }
+        // A start already in flight (launch, or the local-model observer reacting to the engine
+        // switch that came with this choice) is loading the previous selection. It used to make
+        // this choice a no-op, silently dropping a model picked together with an engine switch.
+        // Abandon it through `stop()` instead: its native load cannot be interrupted, and `stop()`
+        // chains the unload after it, so the new model's load waits and only one maps at a time.
+        if runtimeTask != nil {
+            stop()
         }
         onWillReloadModel?()
 
@@ -160,6 +172,7 @@ final class RuntimeBootstrapModel: ObservableObject {
                 if self.runtimeTaskGeneration == generation { self.runtimeTask = nil }
             }
 
+            guard !Task.isCancelled else { return }
             do {
                 try await self.runtimeManager.selectModel(filename: filename)
             } catch {

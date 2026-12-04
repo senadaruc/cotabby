@@ -25,15 +25,18 @@ final class LocalModelDemandObserverTests: XCTestCase {
         let observer: LocalModelDemandObserver
     }
 
-    private func makeRig() throws -> Rig {
+    private func makeRig(files: [String: Int] = ["model.gguf": 1_000], selected: String? = nil) throws -> Rig {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("LocalModelDemand-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         directories.append(directory)
-        try Data(count: 1_000).write(to: directory.appendingPathComponent("model.gguf"))
+        for (name, size) in files {
+            try Data(count: size).write(to: directory.appendingPathComponent(name))
+        }
         let suite = "LocalModelDemand-\(UUID().uuidString)"
         suites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
+        if let selected { defaults.set(selected, forKey: "cotabbySelectedModelFilename") }
         let settings = SuggestionSettingsModel(configuration: .standard, userDefaults: defaults)
         settings.selectEngine(.llamaOpenSource)
         let loader = FakeLlamaLoader()
@@ -86,5 +89,32 @@ final class LocalModelDemandObserverTests: XCTestCase {
         settings.setEngineOverride(nil)
         await waitUntil { self.isReady(runtimeModel) }
         XCTAssertEqual(loader.loads.count, 2)
+    }
+
+    // MARK: - A selection arriving with an engine switch
+
+    /// The power profile (and onboarding) switch the engine to Open Source and pick a model in the
+    /// same turn. The observer's start for the old model is queued first; the selection must still
+    /// win: recorded, persisted, loaded, one load at a time.
+    func test_aModelSelectedTogetherWithAnEngineSwitchIsHonoured() async throws {
+        let rig = try makeRig(files: ["a.gguf": 2_000, "b.gguf": 1_000], selected: "a.gguf")
+        let (settings, runtimeModel, loader, observer) = (rig.settings, rig.runtimeModel, rig.loader, rig.observer)
+        settings.selectEngine(.appleIntelligence)
+        observer.start()
+        loader.hold("a.gguf")
+        defer { loader.release("a.gguf", count: 5) }
+
+        // What `CotabbyAppEnvironment.applyPowerProfile` does for a `.llama("b.gguf")` profile.
+        settings.selectEngine(.llamaOpenSource)
+        let selection = Task { await runtimeModel.selectModel("b.gguf") }
+        await waitUntil { !loader.loads.isEmpty }
+        loader.release("a.gguf")
+        await selection.value
+        await waitUntil { self.isReady(runtimeModel) && runtimeModel.diagnostics.modelFilePath?.hasSuffix("b.gguf") == true }
+
+        XCTAssertEqual(runtimeModel.selectedModelFilename, "b.gguf")
+        XCTAssertEqual(UserDefaults(suiteName: suites.last!)?.string(forKey: "cotabbySelectedModelFilename"), "b.gguf")
+        XCTAssertEqual(loader.loads.last, "b.gguf")
+        XCTAssertEqual(loader.maximumConcurrentLoads, 1)
     }
 }
