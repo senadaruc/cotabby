@@ -27,6 +27,11 @@ final class LlamaRuntimeManager: ObservableObject {
     /// Each stop chains onto the previous one, so unloads also run one at a time.
     private var pendingUnload: Task<Void, Never>?
     private var selectedModelFilename: String?
+    /// Why no model may load right now (the Mac's memory is full, `SystemLoadFallbackController`),
+    /// or nil. Checked where a load would start, so no caller (autocomplete, the Apple language
+    /// fallback, a rewrite, an answer draft) can bring a model back while it is set. A model that is
+    /// still loaded keeps serving until the `stop()` that follows the suspension unloads it.
+    private(set) var loadSuspensionReason: String?
 
     /// Read-only view of the model currently selected for autocomplete generation. Used by
     /// downstream observers (the performance metrics recorder) that want to label a recorded
@@ -66,6 +71,18 @@ final class LlamaRuntimeManager: ObservableObject {
     func configureSelectedModel(filename: String?) {
         selectedModelFilename = normalizedModelFilename(filename)
         CotabbyLogger.runtime.info("Configured selected model: \(self.selectedModelFilename ?? "none")")
+    }
+
+    /// Refuses (with `reason`) or allows again every model load. Suspending does not unload by
+    /// itself; the caller stops the runtime after it, so the unload goes through the same
+    /// `pendingUnload` chain every later load waits for.
+    func suspendLoads(reason: String?) {
+        guard loadSuspensionReason != reason else { return }
+        loadSuspensionReason = reason
+        CotabbyLogger.runtime.info(
+            reason == nil ? "Model loads allowed again" : "Model loads suspended",
+            metadata: ["stage": "system-load", "reason": .string(reason ?? "")]
+        )
     }
 
     /// Ensures the selected local model is resolved and prepared before any generation requests run.
@@ -278,6 +295,17 @@ final class LlamaRuntimeManager: ObservableObject {
             cachedRuntime.resolvedRuntime.modelFileURL == resolvedRuntime.modelFileURL {
             CotabbyLogger.runtime.trace("Using cached runtime for \(requestedModelFilename)")
             return cachedRuntime
+        }
+
+        // A loaded model is reused above; anything past here waits for a load. While memory is
+        // full no load may start, and waiting on one already in flight would only hand out a model
+        // the stop that follows the suspension is about to unload. This check sits before the
+        // in-flight handling on purpose: it never cancels a startup task, so `stop()` still finds
+        // that task and chains the unload after it. The state is left as it is (idle after the
+        // stop) rather than failed: nothing is broken, the load is deferred.
+        if let reason = loadSuspensionReason {
+            CotabbyLogger.runtime.debug("Refused a model load while loads are suspended", metadata: ["stage": "system-load"])
+            throw LlamaRuntimeError.unavailable(reason)
         }
 
         // Deduplicate concurrent prepare calls for the same selected model, but cancel and

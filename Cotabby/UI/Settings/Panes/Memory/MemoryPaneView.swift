@@ -119,7 +119,7 @@ struct MemoryPaneView: View {
             } message: {
                 Text("Your sources and settings stay; only the stored messages are deleted.")
             }
-        case .starting, .disabled:
+        case .starting, .disabled, .paused:
             EmptyView()
         }
     }
@@ -185,6 +185,7 @@ struct MemoryPaneView: View {
             return status.isIndexing ? "Running · indexing in the background" : "Running"
         case .failed(let message): return message
         case .keyMismatch: return "Memory cannot be read with this Mac's key"
+        case .paused(let reason): return reason
         }
     }
 

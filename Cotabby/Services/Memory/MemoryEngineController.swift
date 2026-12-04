@@ -25,6 +25,9 @@ final class MemoryEngineController: ObservableObject {
         case failed(String)
         /// The store was encrypted with a key this Mac's Keychain no longer has.
         case keyMismatch
+        /// On, but held unloaded while the Mac's memory is full (`suspend(reason:)`); starts again
+        /// on its own when memory recovers.
+        case paused(String)
     }
 
     @Published private(set) var state: State = .disabled
@@ -48,6 +51,9 @@ final class MemoryEngineController: ObservableObject {
     private var startTask: Task<Void, Never>?
     /// Whether this run already logged the sources whose "Use for answers" was never set.
     private var didLogUnsetAnswerSources = false
+    /// Why the engine is held unloaded right now (the Mac's memory is full), or nil. Kept apart from
+    /// `isEnabled`, which is the user's saved switch and is never touched by a suspension.
+    private var suspensionReason: String?
 
     /// Opens the store and starts an engine (off the main actor). Injected by tests.
     typealias EngineFactory = @Sendable (
@@ -173,6 +179,31 @@ final class MemoryEngineController: ObservableObject {
         }
     }
 
+    /// Unloads the engine (its embedding model, indexing and searches) while the Mac's memory is
+    /// full, without changing the user's switch. Every path that would start it (launch, the
+    /// switch, Try Again, a finished model download, deleting the data) stays paused until
+    /// `resume()`. Called by `SystemLoadFallbackController`.
+    func suspend(reason: String) {
+        guard suspensionReason != reason else { return }
+        let wasSuspended = suspensionReason != nil
+        suspensionReason = reason
+        guard isEnabled else { return }
+        if !wasSuspended {
+            CotabbyLogger.app.info("Memory paused while the Mac's memory is full", metadata: ["stage": "system-load"])
+            stop()
+        }
+        state = .paused(reason)
+    }
+
+    /// Lifts a suspension and starts the engine again if memory is switched on.
+    func resume() {
+        guard suspensionReason != nil else { return }
+        suspensionReason = nil
+        guard isEnabled else { return }
+        CotabbyLogger.app.info("Memory resumed", metadata: ["stage": "system-load"])
+        start()
+    }
+
     /// Whether the store holds anything to delete (its database file exists).
     var hasStoredMemory: Bool {
         FileManager.default.fileExists(atPath: MemoryEngine.Paths(dataDirectory: paths.dataDirectory).store.path)
@@ -201,6 +232,11 @@ final class MemoryEngineController: ObservableObject {
 
     private func start() {
         guard isEnabled else { return }
+        if let suspensionReason {
+            // Loading the embedding model now would take memory the Mac does not have.
+            state = .paused(suspensionReason)
+            return
+        }
         guard isModelInstalled else {
             state = .needsModel
             return

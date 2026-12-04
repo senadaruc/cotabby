@@ -86,6 +86,46 @@ final class MemoryEngineControllerTests: XCTestCase {
         XCTAssertEqual(made.count, 0, "deleting needs no engine")
     }
 
+    /// A full memory unloads the engine without touching the user's switch; recovery starts it
+    /// again, and nothing starts it while paused.
+    func test_aSuspensionUnloadsWithoutTurningMemoryOffAndResumeStartsItAgain() async throws {
+        let made = EngineLog()
+        let controller = makeController { paths, key, modelURL, conditions in
+            let engine = try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: conditions)
+            made.append(engine)
+            return engine
+        }
+        controller.setEnabled(true)
+        try await waitUntil { controller.state == .running }
+        let first = try XCTUnwrap(controller.engine)
+
+        controller.suspend(reason: "Memory is full")
+        XCTAssertEqual(controller.state, .paused("Memory is full"))
+        XCTAssertTrue(controller.isEnabled, "the saved switch stays on")
+        try await waitUntil { first.isStopped }
+
+        controller.setEnabled(false)
+        controller.setEnabled(true)
+        XCTAssertEqual(controller.state, .paused("Memory is full"), "the switch cannot start it while paused")
+        XCTAssertEqual(made.count, 1)
+
+        controller.resume()
+        try await waitUntil { controller.state == .running }
+        XCTAssertEqual(made.count, 2)
+    }
+
+    /// Memory switched off stays off through a suspension and its end.
+    func test_aSuspensionWhileMemoryIsOffChangesNothing() {
+        let controller = makeController { _, _, _, _ in
+            XCTFail("no engine may start")
+            throw TimedOut()
+        }
+        controller.suspend(reason: "Memory is full")
+        XCTAssertEqual(controller.state, .disabled)
+        controller.resume()
+        XCTAssertEqual(controller.state, .disabled)
+    }
+
     private struct TimedOut: Error {}
 
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool,

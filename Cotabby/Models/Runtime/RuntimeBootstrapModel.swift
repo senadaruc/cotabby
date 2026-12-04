@@ -13,7 +13,19 @@ final class RuntimeBootstrapModel: ObservableObject {
     @Published private(set) var state: RuntimeBootstrapState
     @Published private(set) var diagnostics: LlamaRuntimeDiagnostics
     @Published private(set) var availableModels: [RuntimeModelOption]
+    /// The user's chosen model, persisted. Never changed by the system-load fallback.
     @Published private(set) var selectedModelFilename: String?
+    /// The smaller model the system-load fallback runs instead of the user's while memory is short,
+    /// or nil. Never persisted: when memory recovers the user's own selection is loaded again.
+    @Published private(set) var modelOverrideFilename: String?
+    /// Why no local model may load right now (memory is full), or nil. While set the runtime stays
+    /// unloaded and `startIfNeeded` does nothing.
+    @Published private(set) var loadSuspensionReason: String?
+
+    /// The model the runtime should hold: the override while one is active, else the user's.
+    var effectiveModelFilename: String? {
+        modelOverrideFilename ?? selectedModelFilename
+    }
 
     private let runtimeManager: LlamaRuntimeManager
     private let userDefaults: UserDefaults
@@ -71,7 +83,7 @@ final class RuntimeBootstrapModel: ObservableObject {
     /// Starts runtime preparation exactly once and keeps duplicate launch attempts idempotent.
     /// Idempotent bootstrap ensures only one launch flow is active.
     func startIfNeeded() {
-        guard runtimeTask == nil, !availableModels.isEmpty else {
+        guard runtimeTask == nil, !availableModels.isEmpty, loadSuspensionReason == nil else {
             return
         }
 
@@ -110,6 +122,14 @@ final class RuntimeBootstrapModel: ObservableObject {
 
         selectedModelFilename = filename
         persistSelectedModelFilename(filename)
+
+        // While the system-load fallback holds the runtime (a smaller model, or nothing loaded),
+        // the choice is saved but not loaded: `SystemLoadFallbackController` sees the new selection,
+        // decides again, and the user's model loads once memory allows it.
+        if modelOverrideFilename != nil || loadSuspensionReason != nil {
+            runtimeManager.configureSelectedModel(filename: effectiveModelFilename)
+            return
+        }
         onWillReloadModel?()
 
         runtimeTask = Task { [weak self] in
@@ -129,6 +149,46 @@ final class RuntimeBootstrapModel: ObservableObject {
         }
 
         await runtimeTask?.value
+    }
+
+    /// Applies the system-load fallback's override: `modelFilename` runs instead of the user's
+    /// selection (nil runs theirs), and `suspendReason` keeps every local model unloaded (nil allows
+    /// loads again). Nothing is persisted.
+    ///
+    /// Ordering is what keeps this safe on a Mac that is already short of memory. Suspending stops
+    /// the runtime at once; the unload runs detached and waits for in-flight generations to drain
+    /// (`LlamaRuntimeCore.shutdown`). Switching models stops first and then starts the new one, and
+    /// the new load waits for that unload (`LlamaRuntimeManager.pendingUnload`), so two models are
+    /// never mapped at once. `onWillReloadModel` clears the suggestion pipeline first, so a result
+    /// from the old model cannot render. Lifting a suspension loads nothing here: the app delegate
+    /// starts the runtime again when the effective engine needs it.
+    func applySystemLoadOverride(modelFilename: String?, suspendReason: String?) {
+        let override = modelFilename.flatMap { name in availableModels.contains { $0.filename == name } ? name : nil }
+        let previousEffective = effectiveModelFilename
+        let wasSuspended = loadSuspensionReason != nil
+        // A runtime that holds or is getting a model is reloaded on a change; an idle one just
+        // loads the right model the next time something starts it.
+        let wasRunning: Bool
+        switch state {
+        case .ready, .loading, .starting: wasRunning = true
+        case .idle, .failed: wasRunning = runtimeTask != nil
+        }
+
+        modelOverrideFilename = override
+        loadSuspensionReason = suspendReason
+        runtimeManager.suspendLoads(reason: suspendReason)
+        runtimeManager.configureSelectedModel(filename: effectiveModelFilename)
+
+        if suspendReason != nil {
+            guard !wasSuspended else { return }
+            onWillReloadModel?()
+            stop()
+            return
+        }
+        guard !wasSuspended, wasRunning, effectiveModelFilename != previousEffective else { return }
+        onWillReloadModel?()
+        stop()
+        startIfNeeded()
     }
 
     /// Cancels pending startup work and forwards shutdown to the underlying runtime manager.
@@ -182,7 +242,12 @@ final class RuntimeBootstrapModel: ObservableObject {
 
         selectedModelFilename = resolvedSelection
         persistSelectedModelFilename(resolvedSelection)
-        runtimeManager.configureSelectedModel(filename: resolvedSelection)
+        // An override whose file went away is dropped; the fallback controller sees the new list
+        // and decides again.
+        if let override = modelOverrideFilename, !availableModels.contains(where: { $0.filename == override }) {
+            modelOverrideFilename = nil
+        }
+        runtimeManager.configureSelectedModel(filename: effectiveModelFilename)
     }
 
     private static func resolvedSelectedModelFilename(
