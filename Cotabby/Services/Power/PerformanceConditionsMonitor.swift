@@ -3,8 +3,8 @@ import Foundation
 
 /// File overview:
 /// Gathers the machine conditions the performance tuner reacts to into one published
-/// `PerformanceConditions` value: AC or battery, Low Power Mode, the thermal state, and how busy the
-/// whole GPU is.
+/// `PerformanceConditions` value: AC or battery, Low Power Mode, the thermal state, how busy the
+/// whole GPU is, and the whole Mac's memory and CPU load (`SystemLoadMonitor`).
 ///
 /// Why its own service: each signal arrives differently (two existing monitors, a ProcessInfo
 /// notification, and an IOKit registry read with no notification at all), and the tuner, the
@@ -31,7 +31,8 @@ final class PerformanceConditionsMonitor: ObservableObject {
         powerSourceMonitor: PowerSourceMonitor,
         lowPowerModeMonitor: LowPowerModeMonitor,
         readDeviceGPUPercent: @escaping () -> Double? = { GPUStatisticsReader.read().deviceUtilizationPercent },
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        systemLoad: AnyPublisher<SystemLoadLevel, Never>? = nil
     ) {
         self.readDeviceGPUPercent = readDeviceGPUPercent
         self.now = now
@@ -50,6 +51,12 @@ final class PerformanceConditionsMonitor: ObservableObject {
         lowPowerModeMonitor.$isLowPowerModeEnabled
             .removeDuplicates()
             .sink { [weak self] enabled in self?.update { $0.isLowPowerMode = enabled } }
+            .store(in: &cancellables)
+        // The load monitor samples on its own timer; its level is pushed here as it changes, so a
+        // request never waits on a syscall to learn it.
+        systemLoad?
+            .removeDuplicates()
+            .sink { [weak self] level in self?.update { $0.systemLoad = level } }
             .store(in: &cancellables)
 
         // ProcessInfo posts thermal changes on an unspecified queue; hop to the main queue so the

@@ -1,0 +1,213 @@
+import Combine
+import Foundation
+import Logging
+
+/// File overview:
+/// Samples the whole Mac's memory and CPU on a slow timer and publishes the load level Cotabby acts
+/// on (`SystemLoadLevel`), for the tuner's conditions and the system-load fallback.
+///
+/// Why its own service: there is no notification for "the Mac is thrashing" that fires early enough
+/// (the kernel's memory-pressure event stays at normal while it can still compress), so the level
+/// has to be measured. The measuring is a timer, a syscall off the main actor and a little state
+/// (the previous sample, for rates, and the hysteresis tracker); the deciding is the pure
+/// `SystemLoadPolicy` and `SystemLoadTracker`. Built once by `CotabbyAppEnvironment`, which turns it
+/// on and off with the tuning mode; `PerformanceConditionsMonitor` and
+/// `SystemLoadFallbackController` observe `level`.
+///
+/// Cost: one sample every `sampleIntervalSeconds` is three kernel calls and some arithmetic, done on
+/// a detached task so a Mac stalled in the VM system cannot stall the main actor. Nothing is
+/// sampled while tuning is off.
+///
+/// At launch the first few samples come `launchBurstIntervalSeconds` apart, so a Mac that is already
+/// thrashing is recognised within seconds, before the local model loads (`waitForLaunchVerdict`).
+@MainActor
+final class SystemLoadMonitor: ObservableObject {
+    /// The level to act on, after hysteresis. Normal while sampling is off.
+    @Published private(set) var level: SystemLoadLevel = .normal
+    /// Whether sampling is running (tuning is not off).
+    @Published private(set) var isActive = false
+    /// The latest measurement and its classification, for the logs and diagnostics.
+    private(set) var lastMeasurement: SystemLoadMeasurement?
+    private(set) var lastClassification: SystemLoadPolicy.Classification?
+
+    /// Seconds between samples in steady state. Slow on purpose: the levels change on the scale of
+    /// minutes, and each step down already waits for two readings.
+    nonisolated static let sampleIntervalSeconds: TimeInterval = 15
+    /// Seconds between the first samples after sampling starts.
+    nonisolated static let launchBurstIntervalSeconds: TimeInterval = 2
+    /// Readings taken at the burst interval: the first has no rates; the next two give the two
+    /// consecutive rate-based readings a step down needs.
+    nonisolated static let launchBurstReadings = 3
+
+    /// Reads one sample (a syscall; called off the main actor). The sample's own timestamp is the
+    /// monitor's clock, so tests drive time by the samples they hand in.
+    typealias Reader = @Sendable () -> SystemLoadSample?
+    /// Waits between samples; throws when the wait is cancelled.
+    typealias Sleeper = @Sendable (TimeInterval) async throws -> Void
+
+    private let read: Reader
+    private let sleep: Sleeper
+    /// Bytes the user's selected local model still needs to load on top of what is resident
+    /// (`SystemLoadFallbackPolicy.modelNeedBytes`); read on the main actor for each sample. Settable
+    /// because `CotabbyAppEnvironment` builds the fallback controller that knows the model sizes
+    /// after this monitor, which the controller observes.
+    var modelNeedBytes: @MainActor () -> UInt64
+
+    private var tracker = SystemLoadTracker()
+    private var previousSample: SystemLoadSample?
+    private var loop: Task<Void, Never>?
+    /// Readings since sampling started, for the launch verdict.
+    private var readingsSinceStart = 0
+    private var hasVerdict = false
+    private var verdictWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(
+        read: @escaping Reader = { SystemLoadReader.read() },
+        sleep: @escaping Sleeper = { seconds in try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) },
+        modelNeedBytes: @escaping @MainActor () -> UInt64 = { 0 }
+    ) {
+        self.read = read
+        self.sleep = sleep
+        self.modelNeedBytes = modelNeedBytes
+    }
+
+    /// Starts or stops sampling. Stopping forgets the level and the evidence behind it, so tuning
+    /// turned off and on again starts from a fresh reading rather than an old verdict.
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        if active {
+            readingsSinceStart = 0
+            hasVerdict = false
+            loop = Task { [weak self] in await self?.runLoop() }
+        } else {
+            loop?.cancel()
+            loop = nil
+            tracker.reset()
+            previousSample = nil
+            lastMeasurement = nil
+            lastClassification = nil
+            publish(.normal, from: level, classification: nil, measurement: nil)
+            resolveVerdict()
+        }
+    }
+
+    /// Returns once the monitor has a first verdict on the Mac's load, so launch can decide what to
+    /// load with it in hand. Immediate when sampling is off or a verdict exists. Otherwise after the
+    /// first reading when that already looks normal (a healthy Mac does not wait), or after the
+    /// launch burst (about four seconds) when it does not.
+    func waitForLaunchVerdict() async {
+        guard isActive, !hasVerdict else { return }
+        await withCheckedContinuation { continuation in
+            verdictWaiters.append(continuation)
+        }
+    }
+
+    private func runLoop() async {
+        // Counted per attempt, not per successful reading, so a Mac whose counters cannot be read
+        // falls back to the slow interval instead of retrying every two seconds forever.
+        var attempts = 0
+        while !Task.isCancelled {
+            attempts += 1
+            // The syscalls run detached, off the main actor; only the result hops back.
+            let read = self.read
+            let sample = await Task.detached(priority: .utility) { read() }.value
+            guard !Task.isCancelled else { return }
+            if let sample {
+                ingest(sample)
+            } else {
+                // No reading means no evidence; launch must not wait on a sampler that cannot read.
+                CotabbyLogger.runtime.debug("System load sample unavailable", metadata: ["stage": "system-load"])
+                resolveVerdict()
+            }
+            let interval = attempts < Self.launchBurstReadings
+                ? Self.launchBurstIntervalSeconds : Self.sampleIntervalSeconds
+            do {
+                try await sleep(interval)
+            } catch {
+                return
+            }
+        }
+    }
+
+    /// Folds one sample in: measures it against the previous one, classifies it, steps the tracker
+    /// and publishes a changed level. Internal so tests can drive the monitor sample by sample.
+    func ingest(_ sample: SystemLoadSample) {
+        let measurement = SystemLoadMeasurement(current: sample, previous: previousSample)
+        previousSample = sample
+        let classification = SystemLoadPolicy.classify(measurement, modelNeedBytes: modelNeedBytes())
+        let previousLevel = tracker.level
+        let newLevel = tracker.record(classification.level, at: sample.timestamp)
+        lastMeasurement = measurement
+        lastClassification = classification
+        readingsSinceStart += 1
+
+        // Per-sample detail stays at debug so the info stream carries only transitions.
+        CotabbyLogger.runtime.debug(
+            "System load sample",
+            metadata: Self.metadata(
+                level: newLevel, previous: previousLevel, classification: classification, measurement: measurement
+            ).merging(["reading": .string(classification.level.logLabel)]) { _, new in new }
+        )
+        publish(newLevel, from: previousLevel, classification: classification, measurement: measurement)
+
+        if !hasVerdict,
+           readingsSinceStart >= Self.launchBurstReadings || (readingsSinceStart == 1 && classification.level == .normal) {
+            resolveVerdict()
+        }
+    }
+
+    private func publish(
+        _ newLevel: SystemLoadLevel,
+        from previousLevel: SystemLoadLevel,
+        classification: SystemLoadPolicy.Classification?,
+        measurement: SystemLoadMeasurement?
+    ) {
+        guard newLevel != level else { return }
+        CotabbyLogger.runtime.info(
+            "System load changed to \(newLevel.logLabel)",
+            metadata: Self.metadata(
+                level: newLevel, previous: previousLevel, classification: classification, measurement: measurement
+            )
+        )
+        level = newLevel
+    }
+
+    private func resolveVerdict() {
+        hasVerdict = true
+        let waiters = verdictWaiters
+        verdictWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// The structured fields for `stage == "system-load"` lines; `jq` can filter on any of them.
+    private static func metadata(
+        level: SystemLoadLevel,
+        previous: SystemLoadLevel,
+        classification: SystemLoadPolicy.Classification?,
+        measurement: SystemLoadMeasurement?
+    ) -> Logger.Metadata {
+        var metadata: Logger.Metadata = [
+            "stage": "system-load",
+            "level": .string(level.logLabel),
+            "previous_level": .string(previous.logLabel)
+        ]
+        if let classification { metadata["reason"] = .string(classification.reason) }
+        guard let measurement else { return metadata }
+        metadata["available_mb"] = .stringConvertible(Int(Double(measurement.availableBytes) / 1_048_576))
+        metadata["compressor_pct"] = .stringConvertible(Int((measurement.compressorShare * 100).rounded()))
+        if let rate = measurement.compressionBytesPerSecond {
+            metadata["compression_mb_s"] = .string(String(format: "%.1f", rate / 1_048_576))
+        }
+        if let rate = measurement.swapoutBytesPerSecond {
+            metadata["swap_rate_mb_s"] = .string(String(format: "%.1f", rate / 1_048_576))
+        }
+        if let idle = measurement.cpuIdleShare {
+            metadata["cpu_idle_pct"] = .stringConvertible(Int((idle * 100).rounded()))
+        }
+        if let swap = measurement.swapUsedShare {
+            metadata["swap_used_pct"] = .stringConvertible(Int((swap * 100).rounded()))
+        }
+        return metadata
+    }
+}
