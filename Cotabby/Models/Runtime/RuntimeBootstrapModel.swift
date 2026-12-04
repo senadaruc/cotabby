@@ -31,6 +31,10 @@ final class RuntimeBootstrapModel: ObservableObject {
     private let userDefaults: UserDefaults
     private var cancellables = Set<AnyCancellable>()
     private var runtimeTask: Task<Void, Never>?
+    /// Counts the runtime tasks started. A task clears `runtimeTask` on its way out only while it
+    /// is still the current one: a stopped task can finish after a newer one started (its load is
+    /// not interruptible), and clearing then would let a second start run beside the newer task.
+    private var runtimeTaskGeneration = 0
 
     /// Called immediately before the runtime begins switching models so suggestion state can reset.
     var onWillReloadModel: (() -> Void)?
@@ -88,13 +92,15 @@ final class RuntimeBootstrapModel: ObservableObject {
         }
 
         // A Task lets us call async startup from non-async app lifecycle methods.
+        runtimeTaskGeneration += 1
+        let generation = runtimeTaskGeneration
         runtimeTask = Task { [weak self] in
             guard let self else {
                 return
             }
 
             defer {
-                self.runtimeTask = nil
+                if self.runtimeTaskGeneration == generation { self.runtimeTask = nil }
             }
 
             do {
@@ -132,13 +138,15 @@ final class RuntimeBootstrapModel: ObservableObject {
         }
         onWillReloadModel?()
 
+        runtimeTaskGeneration += 1
+        let generation = runtimeTaskGeneration
         runtimeTask = Task { [weak self] in
             guard let self else {
                 return
             }
 
             defer {
-                self.runtimeTask = nil
+                if self.runtimeTaskGeneration == generation { self.runtimeTask = nil }
             }
 
             do {
@@ -162,6 +170,10 @@ final class RuntimeBootstrapModel: ObservableObject {
     /// never mapped at once. `onWillReloadModel` clears the suggestion pipeline first, so a result
     /// from the old model cannot render. Lifting a suspension loads nothing here: the app delegate
     /// starts the runtime again when the effective engine needs it.
+    ///
+    /// It reads this object's live selection and model list, so it must not run inside one of this
+    /// object's own `@Published` emissions (those fire before the property changes). The fallback
+    /// controller therefore applies its decisions one main-queue turn after its inputs change.
     func applySystemLoadOverride(modelFilename: String?, suspendReason: String?) {
         let override = modelFilename.flatMap { name in availableModels.contains { $0.filename == name } ? name : nil }
         let previousEffective = effectiveModelFilename
@@ -195,6 +207,7 @@ final class RuntimeBootstrapModel: ObservableObject {
     func stop() {
         runtimeTask?.cancel()
         runtimeTask = nil
+        runtimeTaskGeneration += 1
         runtimeManager.stop()
     }
 

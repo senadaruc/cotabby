@@ -20,6 +20,12 @@ final class LlamaRuntimeManager: ObservableObject {
     private let core: LlamaRuntimeCore
     private var startupTask: Task<PreparedLlamaRuntime, Error>?
     private var startupModelFilename: String?
+    /// Which load the manager is waiting for. Bumped by every new load and by everything that
+    /// abandons one (`stop()`, a model switch). The native load cannot be interrupted, so an
+    /// abandoned load still finishes; its awaiter compares the epoch it started with against this
+    /// one and, when they differ, throws its result away instead of reporting the runtime ready,
+    /// filling the cache or clearing the task of the load that replaced it.
+    private var loadEpoch = 0
     private var cachedRuntime: PreparedLlamaRuntime?
     /// The unload the latest `stop()` started. Every load waits for it first: the core still
     /// holds the old model until it runs, so a load that went ahead would find that model, report
@@ -48,13 +54,26 @@ final class LlamaRuntimeManager: ObservableObject {
         )
     }
 
+    /// Loads a resolved model and answers what was loaded. Runs detached, off the main actor.
+    typealias Loader = @Sendable (ResolvedLlamaRuntime, LlamaRuntimeConfiguration) throws -> PreparedLlamaRuntime
+
+    /// The native load, `LlamaRuntimeCore.prepare`, unless a test injects a stand-in. It is the
+    /// only seam: tests that need a load to be slow, or to finish after a stop, swap this one call
+    /// and keep the manager's real task, cache and unload bookkeeping around it.
+    private let load: Loader
+
     init(
         configuration: LlamaRuntimeConfiguration,
-        runtimeLocator: BundledRuntimeLocator
+        runtimeLocator: BundledRuntimeLocator,
+        load: Loader? = nil
     ) {
         self.configuration = configuration
         self.runtimeLocator = runtimeLocator
-        core = LlamaRuntimeCore()
+        let core = LlamaRuntimeCore()
+        self.core = core
+        self.load = load ?? { resolvedRuntime, configuration in
+            try core.prepare(resolvedRuntime: resolvedRuntime, configuration: configuration)
+        }
         refreshAvailableModels()
     }
 
@@ -111,6 +130,7 @@ final class LlamaRuntimeManager: ObservableObject {
         startupTask = nil
         startupModelFilename = nil
         cachedRuntime = nil
+        loadEpoch += 1
 
         _ = try await preparedRuntime()
     }
@@ -270,6 +290,7 @@ final class LlamaRuntimeManager: ObservableObject {
         startupTask = nil
         startupModelFilename = nil
         cachedRuntime = nil
+        loadEpoch += 1
 
         diagnostics.lastLoadStatus = "Stopped"
         state = .idle
@@ -313,7 +334,7 @@ final class LlamaRuntimeManager: ObservableObject {
         if let startupTask {
             if startupModelFilename == requestedModelFilename {
                 CotabbyLogger.runtime.debug("Reusing in-flight startup for \(requestedModelFilename)")
-                return try await awaitPreparedRuntime(startupTask)
+                return try await awaitPreparedRuntime(startupTask, epoch: loadEpoch)
             }
 
             CotabbyLogger.runtime.info("Model changed to \(requestedModelFilename), cancelling previous startup")
@@ -323,27 +344,26 @@ final class LlamaRuntimeManager: ObservableObject {
         }
 
         cachedRuntime = nil
+        loadEpoch += 1
+        let epoch = loadEpoch
 
         state = .starting("Initializing the in-process llama runtime.")
         diagnostics.lastError = nil
         diagnostics.lastLoadStatus = "Starting"
         diagnostics.modelFilePath = resolvedRuntime.modelFileURL.path
         let unloadToFinish = pendingUnload
-        let startupTask = Task.detached { [core, configuration] in
+        let startupTask = Task.detached { [load, configuration] in
             // A stop just before this load (Low Power Mode toggling, a settings change) may not
             // have unloaded yet; loading first would return the model that unload then frees.
             await unloadToFinish?.value
-            return try core.prepare(
-                resolvedRuntime: resolvedRuntime,
-                configuration: configuration
-            )
+            return try load(resolvedRuntime, configuration)
         }
         self.startupTask = startupTask
         startupModelFilename = requestedModelFilename
         CotabbyLogger.runtime.info("Loading \(resolvedRuntime.modelDisplayName) into memory")
         state = .loading("Loading \(resolvedRuntime.modelDisplayName) into memory.")
 
-        return try await awaitPreparedRuntime(startupTask)
+        return try await awaitPreparedRuntime(startupTask, epoch: epoch)
     }
 
     /// Resolves either the explicitly selected model or the default preferred model order.
@@ -381,32 +401,50 @@ final class LlamaRuntimeManager: ObservableObject {
     }
 
     /// Awaits the prepared runtime task and applies the published diagnostics on success.
+    ///
+    /// `epoch` is the `loadEpoch` the load started under. Everything after the `await` first checks
+    /// it is still current: a load that a `stop()` or a newer load overtook finishes anyway (the
+    /// native load ignores cancellation), and committing it would report a model ready that the
+    /// pending unload is about to free, or clear the newer load's task so the next request starts a
+    /// second load beside it. Such a result is answered as a cancellation and touches no state; the
+    /// unload `stop()` chained after the abandoned load frees whatever it mapped.
     private func awaitPreparedRuntime(
-        _ startupTask: Task<PreparedLlamaRuntime, Error>
+        _ startupTask: Task<PreparedLlamaRuntime, Error>,
+        epoch: Int
     ) async throws -> PreparedLlamaRuntime {
+        let result: Result<PreparedLlamaRuntime, Error>
         do {
-            // `Task.value` rethrows if startup failed; the manager converts those failures into
-            // user-facing bootstrap state below.
-            let preparedRuntime = try await startupTask.value
-            cachedRuntime = preparedRuntime
-            apply(preparedRuntime)
-            self.startupTask = nil
-            startupModelFilename = nil
-            return preparedRuntime
-        } catch is CancellationError {
-            self.startupTask = nil
-            startupModelFilename = nil
+            // `Task.value` rethrows if startup failed; the failures become bootstrap state below.
+            result = .success(try await startupTask.value)
+        } catch {
+            result = .failure(error)
+        }
+        guard epoch == loadEpoch else {
+            CotabbyLogger.runtime.debug("Discarded the result of a load that was stopped or replaced")
             throw LlamaRuntimeError.cancelled
-        } catch let error as LlamaRuntimeError {
+        }
+        // Several callers can await one load (`Reusing in-flight startup`); the first to resume
+        // commits it and clears the task, the others find it committed and only read the cache.
+        if self.startupTask == startupTask {
             self.startupTask = nil
             startupModelFilename = nil
+        }
+
+        switch result {
+        case .success(let preparedRuntime):
+            if cachedRuntime?.resolvedRuntime.modelFileURL != preparedRuntime.resolvedRuntime.modelFileURL {
+                cachedRuntime = preparedRuntime
+                apply(preparedRuntime)
+            }
+            return preparedRuntime
+        case .failure(let error) where error is CancellationError:
+            throw LlamaRuntimeError.cancelled
+        case .failure(let error as LlamaRuntimeError):
             diagnostics.lastError = error.localizedDescription
             diagnostics.lastLoadStatus = "Failed"
             state = .failed(error.localizedDescription)
             throw error
-        } catch {
-            self.startupTask = nil
-            startupModelFilename = nil
+        case .failure(let error):
             let runtimeError = LlamaRuntimeError.unavailable(error.localizedDescription)
             diagnostics.lastError = runtimeError.localizedDescription
             diagnostics.lastLoadStatus = "Failed"
