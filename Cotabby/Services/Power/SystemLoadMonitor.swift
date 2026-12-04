@@ -23,7 +23,9 @@ import Logging
 /// readings show memory being fought over, launch holds the model load and memory's engine and the
 /// monitor keeps reading every `launchHoldIntervalSeconds` until the readings span the tracker's
 /// step-down window: a sustained load then steps the level down before anything loads, and a
-/// login-time spike does not. `launchVerdictMaximumWaitSeconds` bounds the hold.
+/// login-time spike does not. While the latest reading shows more memory pressure than the level
+/// settled on, the hold continues, so launch does not load a model the next reading would undo.
+/// `launchVerdictMaximumWaitSeconds` bounds the hold.
 @MainActor
 final class SystemLoadMonitor: ObservableObject {
     /// The level to act on, after hysteresis. Normal while sampling is off.
@@ -197,10 +199,17 @@ final class SystemLoadMonitor: ObservableObject {
         let firstRate = firstRateReadingAt ?? time
         firstRateReadingAt = firstRate
         if classification.level >= .memoryShort { sawMemoryPressure = true }
-        // A healthy first look releases at once; a committed step down is a verdict; and once the
-        // readings span the step-down window, a pressure that did not step the level down was a spike.
-        return !sawMemoryPressure
-            || tracker.level > .normal
+        // A healthy first look releases at once.
+        guard sawMemoryPressure else { return true }
+        // Mixed readings (short, busy, short) can settle the tracker on the lightest of them while
+        // the latest says memory is short: releasing then would load the user's full model only
+        // for the next steady readings to step it down and swap it out. So launch also waits while
+        // the latest reading is a memory level heavier than the settled one; the readings either
+        // step the level down to it or calm, and the maximum wait still bounds the hold.
+        if classification.level >= .memoryShort, classification.level > tracker.level { return false }
+        // A committed step down is a verdict; and once the readings span the step-down window, a
+        // pressure that did not step the level down was a spike.
+        return tracker.level > .normal
             || time.timeIntervalSince(firstRate) >= SystemLoadTracker.minimumStepDownSpanSeconds
     }
 

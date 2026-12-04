@@ -151,6 +151,29 @@ final class SystemLoadMonitorTests: XCTestCase {
         monitor.setActive(false)
     }
 
+    /// Readings that disagree during the hold (short, busy, short, short): the tracker's lightest-
+    /// of-span rule settles on busy at 14 s, which would load the user's full model only for the
+    /// next readings to step it to short and swap it out. Launch waits while the latest reading is
+    /// a memory level heavier than the settled one, and releases on the level the readings agree on.
+    func test_mixedHoldReadingsReleaseLaunchOnTheLevelTheLatestReadingsSupport() async {
+        let base = SystemLoadFixtures.overloadedMac().previous
+        var series = [base]
+        // About 15.6 MiB/s compressed with 39% of RAM in the compressor: memory short, not severe.
+        let short = (compressions: 1_000.0, idle: 0.6), busy = (compressions: 0.0, idle: 0.1)
+        for (offset, rates) in [(2.0, short), (6, busy), (6, short), (6, short), (6, short)] {
+            series += SystemLoadFixtures.samples(
+                from: series.last!, at: [offset], compressionsPerSecond: rates.compressions, idleShare: rates.idle
+            )
+        }
+        let reader = ScriptedReader(series)
+        let monitor = keep(SystemLoadMonitor(read: { reader.read() }, sleep: burstOnly))
+        monitor.setActive(true)
+        await monitor.waitForLaunchVerdict()
+        XCTAssertEqual(monitor.lastClassification?.level, .memoryShort)
+        XCTAssertEqual(monitor.level, .memoryShort, "launch loads the model the readings support, once")
+        monitor.setActive(false)
+    }
+
     func test_theLaunchHoldIsBoundedEvenWhenTheClockDoesNotAdvance() async {
         // The reader repeats its last sample, so after two seconds time stands still.
         let reader = ScriptedReader(SystemLoadFixtures.overloadedSamples(at: [0, 2]))
