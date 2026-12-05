@@ -179,17 +179,22 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 /// Turns a stream of classified readings into the level Cotabby acts on, with hysteresis.
 ///
 /// Stepping down (to a heavier load) is prompt but never on one reading, nor on a few seconds of
-/// readings: it needs `stepDownReadings` readings in a row heavier than the current level that
-/// together span at least `minimumStepDownSpanSeconds`, and goes to the lightest of the readings in
-/// the last such span. At the steady 15 s cadence that is two readings in a row; the readings two
-/// seconds apart at launch cannot step down by themselves, so a few seconds of compression at
-/// login is not taken for a thrashing Mac. The threshold is checked on timestamps, so a reading
-/// that arrives early never needs a third.
+/// readings: it needs `stepDownReadings` readings heavier than the current level among the recent
+/// ones (the last `stepDownLookbackReadings`), spanning at least `minimumStepDownSpanSeconds` from
+/// the first of them to the latest, and goes to the lightest of the heavy readings in the last such
+/// span. The heavy readings need not be in a row: compression on a strained Mac comes in bursts, and
+/// a sampler 15 s apart can read severe, quiet, severe, quiet for as long as the bursts last, which
+/// a rule of readings in a row would never step down on. At the steady cadence that is two heavy
+/// readings among the last four (a minute of readings); the readings two seconds apart at launch
+/// cannot step down by themselves, so a few seconds of compression at login is not taken for a
+/// thrashing Mac. The threshold is checked on timestamps, so a reading that arrives early never
+/// needs a third.
 ///
 /// Stepping back up waits until every reading for `recoveryWindowSeconds` has been lighter than the
 /// current level, then moves to the heaviest level seen in that window. Each step up can reload a
-/// model, which on a loaded Mac is itself expensive, so recovery is slow on purpose; a heavier
-/// reading in the window restarts it.
+/// model, which on a loaded Mac is itself expensive, so recovery is slow on purpose; any reading
+/// that is not lighter, even one alone between quiet ones, restarts it. The two rules are
+/// deliberately lopsided: pressure counts when it recurs, calm only when it is unbroken.
 ///
 /// Recovery out of a memory step is also braked by room for the model (`SystemLoadModelRoom`,
 /// whether what is available covers what the target level would load: the user's model when
@@ -206,8 +211,13 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 ///
 /// A value type owned by `SystemLoadMonitor`, mutated only on the main actor.
 nonisolated struct SystemLoadTracker: Equatable, Sendable {
-    /// Readings in a row heavier than the level needed to step down.
+    /// Readings heavier than the level needed to step down, not necessarily in a row.
     static let stepDownReadings = 2
+    /// How many of the latest readings the step down looks among: a minute at the steady cadence,
+    /// so two heavy readings with one or two quiet ones between them count, and one heavy reading
+    /// a minute does not. When readings come faster than that (launch), the look back also reaches
+    /// to the newest reading `minimumStepDownSpanSeconds` old, so the span can always be met.
+    static let stepDownLookbackReadings = 4
     /// How long those readings must span. Safely below the 15 s steady cadence, so two consecutive
     /// steady readings qualify even when the timer fires a little early (a sleep is never exact),
     /// and well above the 2 s launch burst, so a few seconds of compression at login do not.
@@ -227,8 +237,11 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     private(set) var level: SystemLoadLevel = .normal
     /// When `level` was entered (the first reading for the initial level).
     private(set) var levelSince: Date?
-    /// The current run of readings heavier than `level`, oldest first.
-    private var heavierRun: [Reading] = []
+    /// The latest readings of every level, oldest first: the step down's look back
+    /// (`stepDownLookbackReadings`, see `remember`). Which of them are heavier is judged against
+    /// the level at the time of asking, so after a step down the readings still heavier than the
+    /// new level are already evidence for the next one.
+    private var recentReadings: [Reading] = []
     private var lastReadingAt: Date?
     /// When the current run of readings lighter than `level` began; nil when the last reading was
     /// not lighter.
@@ -249,7 +262,7 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     mutating func record(_ reading: SystemLoadLevel, at time: Date, room: SystemLoadModelRoom = .ample) -> SystemLoadLevel {
         if let last = lastReadingAt,
            time < last || time.timeIntervalSince(last) > Self.maximumReadingGapSeconds {
-            heavierRun.removeAll()
+            recentReadings.removeAll()
             calmSince = nil
             calmCeiling = .normal
             normalSince = nil
@@ -261,15 +274,13 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
             normalSince = nil
         }
         if levelSince == nil { levelSince = time }
+        remember(Reading(level: reading, time: time))
 
-        if reading > level {
-            heavierRun.append(Reading(level: reading, time: time))
-            if let target = sustainedStepDown(at: time) {
-                move(to: target, at: time)
-                return level
-            }
-        } else {
-            heavierRun.removeAll()
+        // Only a heavy reading can complete the evidence for a step down: on a quiet one the level
+        // stays where it is, and a step down then would be a reading late.
+        if reading > level, let target = sustainedStepDown(at: time) {
+            move(to: target, at: time)
+            return level
         }
 
         if reading < level {
@@ -290,15 +301,31 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         return level
     }
 
-    /// The level to step down to, when the run of heavier readings is sustained: enough readings,
-    /// spanning enough time. The lightest reading of the most recent span decides, so one spike
-    /// inside the span does not pull the level past what the rest of it showed.
+    /// Keeps the step down's look back: the last `stepDownLookbackReadings` readings, and further
+    /// back only as far as the newest reading at least `minimumStepDownSpanSeconds` old. At the
+    /// steady cadence the count is the bound (four readings span 45 s); while readings come seconds
+    /// apart at launch the span is, so a run of heavy readings that lasts 12 s is never cut short
+    /// by the count. The oldest reading goes once the next one is already old enough to start a
+    /// span on its own, since the span reaches back only to the newest such reading.
+    private mutating func remember(_ reading: Reading) {
+        recentReadings.append(reading)
+        while recentReadings.count > Self.stepDownLookbackReadings,
+              reading.time.timeIntervalSince(recentReadings[1].time) >= Self.minimumStepDownSpanSeconds {
+            recentReadings.removeFirst()
+        }
+    }
+
+    /// The level to step down to, when the heavier readings in the look back are sustained: enough
+    /// of them, spanning enough time. Quiet readings between them do not break the evidence. The
+    /// lightest heavy reading of the most recent span decides, so one spike inside the span does
+    /// not pull the level past what the rest of it showed.
     private func sustainedStepDown(at time: Date) -> SystemLoadLevel? {
-        // The span reaches back to the newest reading at least `minimumStepDownSpanSeconds` old.
-        guard let spanStart = heavierRun.lastIndex(where: {
+        let heavier = recentReadings.filter { $0.level > level }
+        // The span reaches back to the newest heavy reading at least `minimumStepDownSpanSeconds` old.
+        guard let spanStart = heavier.lastIndex(where: {
             time.timeIntervalSince($0.time) >= Self.minimumStepDownSpanSeconds
-        }), heavierRun.count - spanStart >= Self.stepDownReadings else { return nil }
-        return heavierRun[spanStart...].map(\.level).min()
+        }), heavier.count - spanStart >= Self.stepDownReadings else { return nil }
+        return heavier[spanStart...].map(\.level).min()
     }
 
     /// Whether a recovery due by the window may go ahead. Leaving `busy` loads nothing, so only a
@@ -330,10 +357,9 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     private mutating func move(to newLevel: SystemLoadLevel, at time: Date) {
         level = newLevel
         levelSince = time
-        // The readings that are still heavier than the new level, consecutively up to now, are
-        // already evidence for the next step: two readings at severe after one at short step to
+        // `recentReadings` is kept as it is: the readings still heavier than the new level are
+        // already evidence for the next step, so two readings at severe after one at short step to
         // short and then on to severe without starting over.
-        heavierRun = Array(heavierRun.reversed().prefix { $0.level > newLevel }.reversed())
         calmSince = nil
         calmCeiling = .normal
     }

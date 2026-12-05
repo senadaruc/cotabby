@@ -227,6 +227,46 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(20)), .memorySevere)
     }
 
+    // MARK: - Heavy readings need not come in a row
+
+    /// Bursty compression reads severe, normal, severe, normal every 15 s. Requiring heavy readings
+    /// in a row never stepped down on it; two heavy readings among the last four do.
+    func test_heavyReadingsNeedNotComeInARowToStepDown() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .normal], from: 0), .normal)
+        XCTAssertEqual(feed(&tracker, [.memorySevere], from: 30), .memorySevere)
+        XCTAssertEqual(tracker.levelSince, start.addingTimeInterval(30))
+    }
+
+    func test_alternatingReadingsStepDownAndHoldTheLevel() {
+        var tracker = SystemLoadTracker()
+        let alternating = (0..<40).map { $0.isMultiple(of: 2) ? SystemLoadLevel.normal : .memorySevere }
+        XCTAssertEqual(feed(&tracker, Array(alternating.prefix(4)), from: 0), .memorySevere,
+                       "the second heavy reading, 30 s after the first, steps down")
+        XCTAssertEqual(feed(&tracker, Array(alternating.dropFirst(4)), from: 60), .memorySevere)
+    }
+
+    func test_twoHeavyReadingsAmongTheLastFourStepDownToTheLighterOfThem() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(feed(&tracker, [.memoryShort, .normal, .normal, .memorySevere], from: 0), .memoryShort)
+    }
+
+    func test_heavyReadingsFurtherApartThanTheLookbackNeverStepDown() {
+        var tracker = SystemLoadTracker()
+        let sparse = (0..<24).map { $0.isMultiple(of: 4) ? SystemLoadLevel.memorySevere : .normal }
+        XCTAssertEqual(feed(&tracker, sparse, from: 0), .normal, "one heavy reading a minute is not sustained")
+    }
+
+    /// Heavy readings out of a row still have to span the step-down window: eight seconds apart at
+    /// launch they are one spike, whatever lies between them.
+    func test_nonConsecutiveHeavyReadingsStillNeedTheStepDownSpan() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(tracker.record(.memorySevere, at: start), .normal)
+        XCTAssertEqual(tracker.record(.normal, at: start.addingTimeInterval(4)), .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(8)), .normal)
+        XCTAssertEqual(tracker.record(.normal, at: start.addingTimeInterval(20)), .normal)
+    }
+
     // MARK: - Room for the model (a brake on recovery only)
 
     private func feedWithoutRoom(
