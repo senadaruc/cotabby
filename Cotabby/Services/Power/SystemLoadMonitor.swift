@@ -174,6 +174,7 @@ final class SystemLoadMonitor: ObservableObject {
         let classification = SystemLoadPolicy.classify(measurement)
         let room = SystemLoadModelRoom(needs: modelNeeds(), availableBytes: measurement.availableBytes)
         let previousLevel = tracker.level
+        let previousBackoff = (calmSeconds: tracker.recoveryCalmSeconds, failed: tracker.failedRecoveries)
         let newLevel = tracker.record(classification.level, at: sample.timestamp, room: room)
         lastMeasurement = measurement
         lastClassification = classification
@@ -186,6 +187,7 @@ final class SystemLoadMonitor: ObservableObject {
             ).merging(["reading": .string(classification.level.logLabel)]) { _, new in new }
         )
         publish(newLevel, from: previousLevel, classification: classification, measurement: measurement)
+        logBackoffChange(from: previousBackoff)
 
         guard !hasVerdict else { return }
         launchSamples.append(sample)
@@ -269,6 +271,25 @@ final class SystemLoadMonitor: ObservableObject {
             )
         )
         level = newLevel
+    }
+
+    /// Logs the tracker's recovery backoff when a reading changed it: doubled (or, at the cap,
+    /// counted) by a recovery that its own reload undid, or cleared by one that held. Info, like
+    /// level changes, because it explains why a calm Mac is still waiting for its model.
+    private func logBackoffChange(from previous: (calmSeconds: TimeInterval, failed: Int)) {
+        guard tracker.recoveryCalmSeconds != previous.calmSeconds || tracker.failedRecoveries != previous.failed else {
+            return
+        }
+        CotabbyLogger.runtime.info(
+            "System load recovery now needs \(Int(tracker.recoveryCalmSeconds)) s of calm",
+            metadata: [
+                "stage": "system-load",
+                "level": .string(tracker.level.logLabel),
+                "recovery_calm_s": .stringConvertible(Int(tracker.recoveryCalmSeconds)),
+                "previous_recovery_calm_s": .stringConvertible(Int(previous.calmSeconds)),
+                "failed_recoveries": .stringConvertible(tracker.failedRecoveries)
+            ]
+        )
     }
 
     private func resolveVerdict() {

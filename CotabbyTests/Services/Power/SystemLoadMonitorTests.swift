@@ -105,6 +105,31 @@ final class SystemLoadMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.level, .normal, "with room, recovery goes ahead")
     }
 
+    /// The overnight log of 2026-12-05 on the strained Mac (compressor 38% of RAM, swap 97% used,
+    /// 15 GB available): 0 MB/s at rest, and the recovery's own 6.2 GB load compressing at 112 and
+    /// 108 MB/s 15 and 30 s later. Replayed sample by sample, the first undone recovery makes the
+    /// next one wait 600 s of calm instead of 300.
+    func test_aRecoveryUndoneByItsOwnLoadWaitsTwiceAsLongNextTime() {
+        let monitor = keep(SystemLoadMonitor(read: { nil }))
+        let atRest = SystemLoadFixtures.Stretch(seconds: 15, mebibytesPerSecond: 0, idleShare: 0.9)
+        let loading = SystemLoadFixtures.Stretch(seconds: 15, mebibytesPerSecond: 110, idleShare: 0.6)
+        var series = [SystemLoadFixtures.strainedMacAtLaunch()]
+        func run(_ stretch: SystemLoadFixtures.Stretch, _ count: Int) -> SystemLoadLevel {
+            for _ in 0..<count {
+                let next = SystemLoadFixtures.chain(from: series.last!, [stretch]).last!
+                series.append(next)
+                monitor.ingest(next)
+            }
+            return monitor.level
+        }
+        monitor.ingest(series[0])
+        XCTAssertEqual(run(loading, 2), .memorySevere, "t=30")
+        XCTAssertEqual(run(atRest, 21), .normal, "t=345: 300 s of calm, the model reloads")
+        XCTAssertEqual(run(loading, 2), .memorySevere, "t=375: the reload itself compresses")
+        XCTAssertEqual(run(atRest, 40), .memorySevere, "t=975: 585 s of calm is no longer enough")
+        XCTAssertEqual(run(atRest, 1), .normal, "t=990: 600 s")
+    }
+
     // MARK: - Launch verdict
 
     func test_inactiveMonitorNeverReadsAndAnswersTheVerdictAtOnce() async {

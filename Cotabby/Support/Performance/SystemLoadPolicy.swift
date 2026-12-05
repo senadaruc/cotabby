@@ -205,9 +205,21 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 /// fallback forever. That run is counted on its own, so busy readings earlier in a calm stretch
 /// delay the waiver but cannot cancel it. Room never steps the level down.
 ///
+/// Recovery out of a memory step backs off when it keeps being undone. On a Mac that is strained at
+/// rest, the recovery's own reload (gigabytes made resident) forces the kernel to compress, which
+/// reads as the pressure that steps the level straight back down: observed as a 6.2 GB load and
+/// unload every six minutes all night. A step back into a memory step whose pressure began within
+/// `failedRecoveryWindowSeconds` of such a recovery is a failed recovery, and each one doubles the
+/// calm the next recovery needs (`recoveryCalmSeconds`, from `recoveryWindowSeconds` up to
+/// `maximumRecoveryWindowSeconds`). A recovery that lasts `heldRecoverySeconds` without being undone
+/// clears the backoff. The tracker cannot see the load itself; timing is the attribution, and an
+/// unrelated burst that happens to follow a reload only costs one doubling, which the next recovery
+/// that holds gives back. Recoveries out of `busy` load nothing and are never judged.
+///
 /// A gap longer than `maximumReadingGapSeconds` (the Mac slept, sampling was off) forgets the
 /// unconfirmed evidence on both sides: readings across a sleep are not consecutive. The level itself
-/// stays, so a Mac that went to sleep thrashing is not treated as healthy on waking.
+/// stays, so a Mac that went to sleep thrashing is not treated as healthy on waking; so does the
+/// recovery backoff, which is the Mac's history rather than evidence about now.
 ///
 /// A value type owned by `SystemLoadMonitor`, mutated only on the main actor.
 nonisolated struct SystemLoadTracker: Equatable, Sendable {
@@ -222,8 +234,18 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     /// steady readings qualify even when the timer fires a little early (a sleep is never exact),
     /// and well above the 2 s launch burst, so a few seconds of compression at login do not.
     static let minimumStepDownSpanSeconds: TimeInterval = 12
-    /// How long every reading must stay lighter before the level steps up.
+    /// How long every reading must stay lighter before the level steps up, while no recovery has
+    /// been undone (`recoveryCalmSeconds` is this, doubled per failed recovery).
     static let recoveryWindowSeconds: TimeInterval = 300
+    /// A step back into a memory step whose pressure began this soon after a recovery out of one
+    /// undoes that recovery. Overnight the reload's compression came 16 s after the recovery and
+    /// stepped down 31 s after it; two minutes leaves room for a slower load.
+    static let failedRecoveryWindowSeconds: TimeInterval = 120
+    /// The most calm the recovery backoff asks for, so a Mac that keeps failing still gets its model
+    /// back once an hour of calm says the reload might hold.
+    static let maximumRecoveryWindowSeconds: TimeInterval = 3_600
+    /// A recovery out of a memory step that lasts this long without being undone clears the backoff.
+    static let heldRecoverySeconds: TimeInterval = 900
     /// The longest recovery from a memory step waits for room for the model, once nothing presses.
     static let maximumRoomHoldSeconds: TimeInterval = 900
     /// A longer silence between readings breaks the evidence.
@@ -253,6 +275,14 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     /// describe the whole calm run, where one busy reading would hold the ceiling above normal
     /// for as long as the run lasts.
     private var normalSince: Date?
+    /// The calm the next recovery needs: `recoveryWindowSeconds`, doubled for each failed recovery
+    /// since the last one that held, up to `maximumRecoveryWindowSeconds`.
+    private(set) var recoveryCalmSeconds: TimeInterval = Self.recoveryWindowSeconds
+    /// Failed recoveries since the last one that held, for the logs.
+    private(set) var failedRecoveries = 0
+    /// When the latest recovery out of a memory step happened, while it is still on trial: until
+    /// the next step back into a memory step judges it, or it has held for `heldRecoverySeconds`.
+    private var recoveryOnTrialSince: Date?
 
     init() {}
 
@@ -275,11 +305,17 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         }
         if levelSince == nil { levelSince = time }
         remember(Reading(level: reading, time: time))
+        if let since = recoveryOnTrialSince, time.timeIntervalSince(since) >= Self.heldRecoverySeconds {
+            // The recovery held: whatever failed before it, the Mac can carry the model now.
+            recoveryOnTrialSince = nil
+            failedRecoveries = 0
+            recoveryCalmSeconds = Self.recoveryWindowSeconds
+        }
 
         // Only a heavy reading can complete the evidence for a step down: on a quiet one the level
         // stays where it is, and a step down then would be a reading late.
         if reading > level, let target = sustainedStepDown(at: time) {
-            move(to: target, at: time)
+            move(to: target, at: time, pressureSince: pressureOnset(at: time))
             return level
         }
 
@@ -287,7 +323,7 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
             if let since = calmSince {
                 calmCeiling = max(calmCeiling, reading)
                 let calmFor = time.timeIntervalSince(since)
-                if calmFor >= Self.recoveryWindowSeconds, mayRecover(at: time, room: room) {
+                if calmFor >= recoveryCalmSeconds, mayRecover(at: time, room: room) {
                     move(to: calmCeiling, at: time)
                 }
             } else {
@@ -328,6 +364,15 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         return heavier[spanStart...].map(\.level).min()
     }
 
+    /// When the pressure behind a step down began: the first heavy reading in the look back since
+    /// the recovery on trial (or at all, without one). A failed recovery is judged on this rather
+    /// than on when the step down was confirmed, because heavy readings that are not in a row can
+    /// take a minute to confirm a load that began seconds after the reload.
+    private func pressureOnset(at time: Date) -> Date {
+        let since = recoveryOnTrialSince ?? .distantPast
+        return recentReadings.first { $0.level > level && $0.time >= since }?.time ?? time
+    }
+
     /// Whether a recovery due by the window may go ahead. Leaving `busy` loads nothing, so only a
     /// memory step waits for room for what its target level loads, and that wait ends once the
     /// readings have been normal for `maximumRoomHoldSeconds` in a row.
@@ -354,7 +399,23 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
         self = SystemLoadTracker()
     }
 
-    private mutating func move(to newLevel: SystemLoadLevel, at time: Date) {
+    /// Moves to `newLevel` and keeps the recovery backoff's books. `pressureSince` is when the
+    /// evidence for a step down began (the step itself when there is no reading behind it, as at
+    /// the launch bound).
+    private mutating func move(to newLevel: SystemLoadLevel, at time: Date, pressureSince: Date? = nil) {
+        if newLevel < level {
+            // Leaving a memory step reloads a model (the user's, or the smaller one at the short
+            // step), so that recovery goes on trial; leaving busy loads nothing.
+            if level >= .memoryShort { recoveryOnTrialSince = time }
+        } else if newLevel >= .memoryShort, let since = recoveryOnTrialSince {
+            // The first step back into a memory step after a recovery judges it, failed or not. A
+            // step to busy unloads nothing, so it leaves the recovery on trial.
+            recoveryOnTrialSince = nil
+            if (pressureSince ?? time).timeIntervalSince(since) <= Self.failedRecoveryWindowSeconds {
+                failedRecoveries += 1
+                recoveryCalmSeconds = min(recoveryCalmSeconds * 2, Self.maximumRecoveryWindowSeconds)
+            }
+        }
         level = newLevel
         levelSince = time
         // `recentReadings` is kept as it is: the readings still heavier than the new level are

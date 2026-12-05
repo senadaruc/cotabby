@@ -267,6 +267,139 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(tracker.record(.normal, at: start.addingTimeInterval(20)), .normal)
     }
 
+    // MARK: - Recovery backoff
+
+    /// Steps down to severe at t=15 and recovers at t=330, after 300 s of calm.
+    private func recoverFromSevereOnce(_ tracker: inout SystemLoadTracker) {
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 21), from: 30), .normal)
+    }
+
+    /// Recovers at 330, is undone at 360, and recovers again at 975 after the doubled 600 s.
+    private func recoverAfterOneFailedRecovery(_ tracker: inout SystemLoadTracker) {
+        recoverFromSevereOnce(&tracker)
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 345), .memorySevere)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 41), from: 375), .normal)
+    }
+
+    /// The overnight cycle of 2026-12-05 (128 GB Mac, compressor 36% of RAM, swap 97% used): each
+    /// recovery reloaded the 6.2 GB model, the load itself compressed at 80 to 120 MB/s, and two
+    /// severe readings 16 and 31 s later unloaded it again, every six minutes, ten times. A recovery
+    /// undone that quickly doubles the calm the next one needs.
+    func test_aRecoveryUndoneByItsOwnLoadDoublesTheCalmTheNextOneNeeds() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 345), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 1)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600)
+
+        // Calm from t=375: 300 s is no longer enough, 600 s is.
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 40), from: 375), .memorySevere)
+        XCTAssertEqual(feed(&tracker, [.normal], from: 975), .normal)
+
+        // Undone again: the next recovery needs 1,200 s.
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 990), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 2)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 1_200)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 80), from: 1_020), .memorySevere)
+        XCTAssertEqual(feed(&tracker, [.normal], from: 2_220), .normal)
+    }
+
+    func test_theRecoveryBackoffDoublesUpToAnHour() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 0)
+        var now: TimeInterval = 30
+        var required: [TimeInterval] = []
+        for _ in 0..<6 {
+            let calmReadings = Int(tracker.recoveryCalmSeconds / 15) + 1
+            XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: calmReadings), from: now), .normal)
+            now += Double(calmReadings) * 15
+            XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: now), .memorySevere)
+            now += 30
+            required.append(tracker.recoveryCalmSeconds)
+        }
+        XCTAssertEqual(required, [600, 1_200, 2_400, 3_600, 3_600, 3_600])
+        XCTAssertEqual(tracker.failedRecoveries, 6)
+    }
+
+    func test_aRecoveryThatHoldsFifteenMinutesClearsTheBackoff() {
+        var tracker = SystemLoadTracker()
+        recoverAfterOneFailedRecovery(&tracker) // recovered at 975
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 59), from: 990), .normal) // to 1,860
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600, "885 s is not yet a recovery that held")
+        XCTAssertEqual(feed(&tracker, [.normal], from: 1_875), .normal)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300, "a recovery that held 900 s clears the backoff")
+        XCTAssertEqual(tracker.failedRecoveries, 0)
+
+        // The next step down is long after that recovery, and the next recovery needs 300 s again.
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 1_890), .memorySevere)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 21), from: 1_920), .normal)
+    }
+
+    func test_aStepDownWellAfterARecoveryIsNotAFailedRecovery() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        _ = feed(&tracker, Array(repeating: .normal, count: 10), from: 345) // to 480
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 495), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 0, "pressure 165 s after the reload is not the reload's")
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+    }
+
+    /// The step down that follows a reload can take longer to confirm than the window when its
+    /// readings are not in a row: what counts is when the pressure began.
+    func test_aStepDownWhosePressureBeganInsideTheWindowIsAFailedRecovery() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        _ = feed(&tracker, Array(repeating: .normal, count: 6), from: 345) // to 420
+        // Severe 105 s after the recovery, quiet, quiet, severe at 150 s: steps down at 480.
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .normal, .normal, .memorySevere], from: 435), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 1)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600)
+    }
+
+    func test_aSamplingGapKeepsTheBackoff() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 345)
+        _ = feed(&tracker, Array(repeating: .normal, count: 10), from: 375)
+        // The Mac slept: calm before and after does not add up, and the backoff stays.
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 40), from: 1_200), .memorySevere)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600)
+        XCTAssertEqual(feed(&tracker, [.normal], from: 1_800), .normal)
+    }
+
+    /// Leaving busy loads nothing, so a step down after it is not Cotabby's own doing.
+    func test_aRecoveryFromBusyIsNeverBackedOff() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.busy, .busy], from: 0)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 21), from: 30), .normal)
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 345), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 0)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+    }
+
+    /// A reload that only makes the Mac busy unloads nothing: only a step back into a memory step
+    /// undoes the recovery, and it still counts when a busy step came first.
+    func test_onlyAStepBackIntoAMemoryStepUndoesARecovery() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        XCTAssertEqual(feed(&tracker, [.busy, .busy], from: 345), .busy)
+        XCTAssertEqual(tracker.failedRecoveries, 0)
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 375), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 1, "pressure 45 s after the reload")
+    }
+
+    func test_resetClearsTheBackoff() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 345)
+        tracker.reset()
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+        XCTAssertEqual(tracker.failedRecoveries, 0)
+    }
+
     // MARK: - Room for the model (a brake on recovery only)
 
     private func feedWithoutRoom(
