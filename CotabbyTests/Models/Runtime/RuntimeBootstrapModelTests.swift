@@ -426,6 +426,18 @@ final class RuntimeBootstrapModelTests: XCTestCase {
         }
     }
 
+    // MARK: - Load state
+
+    /// The system-load monitor's signal for Cotabby's own load: starting and loading are a load,
+    /// a settled state is not.
+    func test_onlyStartingAndLoadingAreALoadInProgress() {
+        XCTAssertTrue(RuntimeBootstrapState.starting("").isLoadingModel)
+        XCTAssertTrue(RuntimeBootstrapState.loading("").isLoadingModel)
+        XCTAssertFalse(RuntimeBootstrapState.idle.isLoadingModel)
+        XCTAssertFalse(RuntimeBootstrapState.ready("").isLoadingModel)
+        XCTAssertFalse(RuntimeBootstrapState.failed("").isLoadingModel)
+    }
+
     // MARK: - Shutdown forwarding
 
     func test_stop_returnsRuntimeToIdleAfterFailure() throws {

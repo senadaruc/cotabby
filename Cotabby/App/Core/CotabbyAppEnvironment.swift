@@ -937,7 +937,7 @@ final class CotabbyAppEnvironment {
     }
 
     /// Turns load sampling on whenever tuning is on and off whenever it is off, so a user with tuning
-    /// off pays no syscall at all. Called by `AppDelegate` at launch (never in the XCTest host, so
+    /// off pays no syscall at all, and tells the monitor when Cotabby's own models load. Called by `AppDelegate` at launch (never in the XCTest host, so
     /// tests do not sample the machine running them).
     func startSystemLoadMonitoring() {
         suggestionSettings.$performanceTuningMode
@@ -945,6 +945,20 @@ final class CotabbyAppEnvironment {
             .removeDuplicates()
             .sink { [weak systemLoadMonitor] active in systemLoadMonitor?.setActive(active) }
             .store(in: &cancellables)
+        // Cotabby's own model loads, the local llama model and memory's embedding model, as one
+        // signal: while either loads, and for a settling time after, the memory pressure the load
+        // causes is its own cost, not a reason to unload what it just loaded. The two states are
+        // the ones the runtime and the memory controller already publish for the UI, so no new
+        // plumbing reaches into either. `@Published` emits the new value before the property
+        // changes, which is all this reads.
+        Publishers.CombineLatest(
+            runtimeModel.$state.map(\.isLoadingModel),
+            memoryController.$state.map { $0 == .starting }
+        )
+        .map { llamaLoading, embeddingLoading in llamaLoading || embeddingLoading }
+        .removeDuplicates()
+        .sink { [weak systemLoadMonitor] loading in systemLoadMonitor?.noteOwnModelLoad(inProgress: loading) }
+        .store(in: &cancellables)
     }
 
     /// Whether Cotabby is on where focus is, by exactly the rules suggestions use

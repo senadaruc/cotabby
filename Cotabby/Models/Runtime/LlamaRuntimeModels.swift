@@ -24,6 +24,16 @@ enum RuntimeBootstrapState: Equatable, Sendable {
         }
     }
 
+    /// Whether a model is being loaded right now (`starting` covers the wait for a previous
+    /// unload, `loading` the mapping itself). The system-load monitor sets the memory pressure of
+    /// such a load aside instead of reading it as the Mac's (`SystemLoadMonitor.noteOwnModelLoad`).
+    var isLoadingModel: Bool {
+        switch self {
+        case .starting, .loading: return true
+        case .idle, .ready, .failed: return false
+        }
+    }
+
     /// Convenience accessor for callers that only care about the failed case (e.g. the Settings
     /// sidebar's attention evaluator). Returns `nil` for healthy states so the call site stays a
     /// single `if let` rather than a multi-case switch.
