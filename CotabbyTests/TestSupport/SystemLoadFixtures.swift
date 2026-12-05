@@ -123,23 +123,26 @@ enum SystemLoadFixtures {
         }
     }
 
-    /// One stretch of a chained series: `seconds` long, at `mebibytesPerSecond` compressed and
-    /// `idleShare` CPU idle.
+    /// One stretch of a chained series: `seconds` long, at `mebibytesPerSecond` compressed,
+    /// `idleShare` CPU idle and `swapoutMebibytesPerSecond` written to swap.
     struct Stretch {
         var seconds: TimeInterval
         var mebibytesPerSecond: Double
         var idleShare: Double
+        var swapoutMebibytesPerSecond: Double = 0
     }
 
     /// Samples taken one after another from `base`, each stretch measured against the one before.
     static func chain(from base: SystemLoadSample, _ stretches: [Stretch]) -> [SystemLoadSample] {
         var series = [base]
         for stretch in stretches {
-            series += samples(
+            var next = samples(
                 from: series.last!, at: [stretch.seconds],
                 compressionsPerSecond: stretch.mebibytesPerSecond * Double(mib) / Double(pageSize),
                 idleShare: stretch.idleShare
-            )
+            )[0]
+            next.cumulativeSwapouts += UInt64(stretch.swapoutMebibytesPerSecond * Double(mib) / Double(pageSize) * stretch.seconds)
+            series.append(next)
         }
         return series
     }

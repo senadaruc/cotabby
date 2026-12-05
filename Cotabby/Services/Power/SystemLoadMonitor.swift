@@ -29,6 +29,11 @@ import Logging
 /// before anything loads, and a login-time spike does not. While the latest reading shows more memory pressure than the level
 /// settled on, the hold continues, so launch does not load a model the next reading would undo.
 /// `launchVerdictMaximumWaitSeconds` bounds the hold.
+///
+/// After the hold, loading the model is itself a burst of memory pressure on a strained Mac (the
+/// kernel compresses to make room for it). The app tells the monitor when its own model loads run
+/// (`noteOwnModelLoad`), and the tracker sets the memory readings of that load and its settling
+/// time aside instead of unloading the model it just paid to load (`SystemLoadTracker`).
 @MainActor
 final class SystemLoadMonitor: ObservableObject {
     /// The level to act on, after hysteresis. Normal while sampling is off.
@@ -69,7 +74,16 @@ final class SystemLoadMonitor: ObservableObject {
     /// after this monitor, which the controller observes.
     var modelNeeds: @MainActor () -> SystemLoadModelNeeds
 
-    private var tracker = SystemLoadTracker()
+    /// The hysteresis. Readable (not writable) outside so tests and diagnostics can see the
+    /// recovery backoff and the settling window.
+    private(set) var tracker = SystemLoadTracker()
+    /// Whether one of Cotabby's own model loads is running, as last told (`noteOwnModelLoad`).
+    /// Kept here as well as in the tracker so a restart of sampling mid-load can tell it again.
+    private var isOwnLoadInProgress = false
+    /// The readings the open settling window set aside, and the fastest compression among them,
+    /// for the line logged when it closes.
+    private var setAsideReadings = 0
+    private var setAsidePeakCompression: Double = 0
     private var previousSample: SystemLoadSample?
     private var loop: Task<Void, Never>?
     /// Launch-verdict evidence since sampling started: when the first sample came, and whether any
@@ -99,6 +113,10 @@ final class SystemLoadMonitor: ObservableObject {
         guard active != isActive else { return }
         isActive = active
         if active {
+            // A load that began while sampling was off still settles: the reset tracker did not see it.
+            if isOwnLoadInProgress, tracker.ownLoadSettling == nil {
+                noteOwnModelLoad(inProgress: true, at: Date(), force: true)
+            }
             firstSampleAt = nil
             sawMemoryPressure = false
             isStrainedAtLaunch = false
@@ -109,6 +127,8 @@ final class SystemLoadMonitor: ObservableObject {
             loop?.cancel()
             loop = nil
             tracker.reset()
+            setAsideReadings = 0
+            setAsidePeakCompression = 0
             previousSample = nil
             lastMeasurement = nil
             lastClassification = nil
@@ -128,6 +148,23 @@ final class SystemLoadMonitor: ObservableObject {
         await withCheckedContinuation { continuation in
             verdictWaiters.append(continuation)
         }
+    }
+
+    /// Cotabby began or finished loading a model of its own (the local llama model or memory's
+    /// embedding model): the memory pressure the load itself causes is then set aside for a
+    /// settling window instead of stepping the level down (`SystemLoadTracker.noteOwnLoad`).
+    /// `CotabbyAppEnvironment` calls it on every change of the two models' load states; `time` is
+    /// the wall clock, the same clock the samples are stamped with. Tests pass their own times.
+    func noteOwnModelLoad(inProgress: Bool, at time: Date = Date()) {
+        noteOwnModelLoad(inProgress: inProgress, at: time, force: false)
+    }
+
+    private func noteOwnModelLoad(inProgress: Bool, at time: Date, force: Bool) {
+        guard force || inProgress != isOwnLoadInProgress else { return }
+        isOwnLoadInProgress = inProgress
+        let before = tracker.ownLoadSettling
+        tracker.noteOwnLoad(inProgress: inProgress, at: time)
+        logSettlingChange(from: before)
     }
 
     private func runLoop() async {
@@ -175,17 +212,26 @@ final class SystemLoadMonitor: ObservableObject {
         let room = SystemLoadModelRoom(needs: modelNeeds(), availableBytes: measurement.availableBytes)
         let previousLevel = tracker.level
         let previousBackoff = (calmSeconds: tracker.recoveryCalmSeconds, failed: tracker.failedRecoveries)
-        let newLevel = tracker.record(classification.level, at: sample.timestamp, room: room)
+        let previousSettling = tracker.ownLoadSettling
+        let newLevel = tracker.record(
+            classification.level, at: sample.timestamp, room: room, isEmergency: SystemLoadPolicy.isEmergency(measurement)
+        )
         lastMeasurement = measurement
         lastClassification = classification
+        let setAside = tracker.lastReadingWasSetAside
+        if setAside {
+            setAsideReadings += 1
+            setAsidePeakCompression = max(setAsidePeakCompression, measurement.compressionBytesPerSecond ?? 0)
+        }
 
         // Per-sample detail stays at debug so the info stream carries only transitions.
-        CotabbyLogger.runtime.debug(
-            "System load sample",
-            metadata: Self.metadata(
-                level: newLevel, previous: previousLevel, classification: classification, measurement: measurement
-            ).merging(["reading": .string(classification.level.logLabel)]) { _, new in new }
+        var sampleMetadata = Self.metadata(
+            level: newLevel, previous: previousLevel, classification: classification, measurement: measurement
         )
+        sampleMetadata["reading"] = .string(classification.level.logLabel)
+        if setAside { sampleMetadata["attributed_to_own_load"] = "true" }
+        CotabbyLogger.runtime.debug("System load sample", metadata: sampleMetadata)
+        logSettlingChange(from: previousSettling)
         publish(newLevel, from: previousLevel, classification: classification, measurement: measurement)
         logBackoffChange(from: previousBackoff)
 
@@ -290,6 +336,42 @@ final class SystemLoadMonitor: ObservableObject {
                 "failed_recoveries": .stringConvertible(tracker.failedRecoveries)
             ]
         )
+    }
+
+    /// Logs a settling window opening or closing, at info like level changes: it explains why a
+    /// Mac compressing hard kept its model. A window closes lazily, on the first reading or load
+    /// event at or after its end, so the close line comes up to one sample late; it carries the
+    /// window's own times. Extending an open window (a further load inside it) logs nothing.
+    private func logSettlingChange(from before: SystemLoadTracker.OwnLoadSettling?) {
+        let after = tracker.ownLoadSettling
+        guard before?.openedAt != after?.openedAt else { return }
+        if let before {
+            CotabbyLogger.runtime.info(
+                "System load: Cotabby's own model load has settled; \(setAsideReadings) reading(s) were set aside",
+                metadata: [
+                    "stage": "system-load",
+                    "level": .string(tracker.level.logLabel),
+                    "settling": "ended",
+                    "settling_window_s": .string(String(format: "%.1f", before.closesAt.timeIntervalSince(before.openedAt))),
+                    "set_aside_readings": .stringConvertible(setAsideReadings),
+                    "peak_set_aside_compression_mb_s": .string(String(format: "%.1f", setAsidePeakCompression / 1_048_576))
+                ]
+            )
+            setAsideReadings = 0
+            setAsidePeakCompression = 0
+        }
+        if after != nil {
+            CotabbyLogger.runtime.info(
+                "System load: setting memory pressure aside while Cotabby's own model load settles",
+                metadata: [
+                    "stage": "system-load",
+                    "level": .string(tracker.level.logLabel),
+                    "settling": "started",
+                    "settling_after_load_s": .stringConvertible(Int(SystemLoadTracker.ownLoadSettlingSeconds)),
+                    "maximum_load_s": .stringConvertible(Int(SystemLoadTracker.maximumOwnLoadSeconds))
+                ]
+            )
+        }
     }
 
     private func resolveVerdict() {
