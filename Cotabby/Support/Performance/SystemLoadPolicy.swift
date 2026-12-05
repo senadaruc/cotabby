@@ -103,6 +103,15 @@ nonisolated enum SystemLoadPolicy {
         return Classification(level: .normal, reason: facts)
     }
 
+    /// Whether a measurement is an emergency that no attribution may set aside: writing to swap at
+    /// the severe rate. That is real paging to disk, which slows every app on the Mac whoever caused
+    /// it, so it steps the level down even while Cotabby's own model load settles
+    /// (`SystemLoadTracker.ownLoadSettling`). Compression alone, however fast, is not an emergency:
+    /// it is how the kernel makes room for a freshly mapped model, and it ends once the room is made.
+    static func isEmergency(_ measurement: SystemLoadMeasurement) -> Bool {
+        (measurement.swapoutBytesPerSecond ?? 0) >= severeSwapoutBytesPerSecond
+    }
+
     /// Swap this full counts as strain at rest (with `isStrainedAtRest`).
     static let strainedSwapUsedShare = 0.5
 
@@ -212,9 +221,25 @@ nonisolated struct SystemLoadModelRoom: Equatable, Sendable {
 /// `failedRecoveryWindowSeconds` of such a recovery is a failed recovery, and each one doubles the
 /// calm the next recovery needs (`recoveryCalmSeconds`, from `recoveryWindowSeconds` up to
 /// `maximumRecoveryWindowSeconds`). A recovery that lasts `heldRecoverySeconds` without being undone
-/// clears the backoff. The tracker cannot see the load itself; timing is the attribution, and an
-/// unrelated burst that happens to follow a reload only costs one doubling, which the next recovery
-/// that holds gives back. Recoveries out of `busy` load nothing and are never judged.
+/// clears the backoff. Timing is the attribution: the load's own burst is set aside (below), so what
+/// this catches is pressure that begins soon after the load has settled, and an unrelated burst
+/// that happens to follow a reload only costs one doubling, which the next recovery that holds
+/// gives back. Recoveries out of `busy` load nothing and are never judged.
+///
+/// Cotabby's own model loads are not evidence against the Mac. Mapping a 6.2 GB model into a Mac
+/// whose memory is already compressed makes the kernel compress for half a minute to make room
+/// (build s967: 526 MB/s 9 s after the load), which reads exactly like the thrashing the memory
+/// steps exist for; unloading on it throws away a cost already paid and guarantees the next load
+/// pays it again. So while a load of Cotabby's own runs, and for `ownLoadSettlingSeconds` after it
+/// finishes (`noteOwnLoad`), memory readings are set aside: they are neither evidence for a step
+/// down nor calm for a recovery. The window opens a fresh look back, so readings from before the
+/// load never combine with readings after it, and pressure that outlasts the window (another
+/// app's, such as a VM's) steps down by the usual rule on fresh readings. It is bounded: a load
+/// still running after `maximumOwnLoadSeconds` stops shielding the readings, no window outlives
+/// `maximumOwnLoadWindowSeconds`, and swapping out at the severe rate (`SystemLoadPolicy.
+/// isEmergency`, real paging to disk rather than compression) is never set aside. Every load goes
+/// on trial like a recovery, measured from the window's close, so the backoff above remains the
+/// safety net for loads whose cost outlasts the window.
 ///
 /// A gap longer than `maximumReadingGapSeconds` (the Mac slept, sampling was off) forgets the
 /// unconfirmed evidence on both sides: readings across a sleep are not consecutive. The level itself
@@ -250,6 +275,18 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     static let maximumRoomHoldSeconds: TimeInterval = 900
     /// A longer silence between readings breaks the evidence.
     static let maximumReadingGapSeconds: TimeInterval = 90
+    /// How long after Cotabby's own model load finishes its memory readings stay set aside. Build
+    /// s967's launch loaded 6.2 GB in 6 s and the kernel then compressed at 526, 276 and 102 MB/s in
+    /// the readings 9, 24 and 39 s after the load, and 0 at 55 s; the overnight reloads compressed
+    /// at about 110 MB/s for 30 s. 45 s covers three readings at the 15 s cadence. A reading just
+    /// past it can still measure the tail of the burst, but alone it is not sustained.
+    static let ownLoadSettlingSeconds: TimeInterval = 45
+    /// A load still running this long after it began stops shielding the readings: the 6.2 GB
+    /// model loads in seconds, so a minute means the Mac itself is struggling.
+    static let maximumOwnLoadSeconds: TimeInterval = 60
+    /// No settling window lasts longer than this after it opened, however many loads follow each
+    /// other inside it.
+    static let maximumOwnLoadWindowSeconds: TimeInterval = maximumOwnLoadSeconds + ownLoadSettlingSeconds
 
     private struct Reading: Equatable, Sendable {
         var level: SystemLoadLevel
@@ -280,16 +317,90 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
     private(set) var recoveryCalmSeconds: TimeInterval = Self.recoveryWindowSeconds
     /// Failed recoveries since the last one that held, for the logs.
     private(set) var failedRecoveries = 0
-    /// When the latest recovery out of a memory step happened, while it is still on trial: until
-    /// the next step back into a memory step judges it, or it has held for `heldRecoverySeconds`.
+    /// When the latest recovery out of a memory step (or the close of the latest own load's
+    /// settling window) happened, while it is still on trial: until the next step back into a
+    /// memory step judges it, or it has held for `heldRecoverySeconds`.
     private var recoveryOnTrialSince: Date?
+
+    /// A settling window: the time around one of Cotabby's own model loads (or several in a row)
+    /// whose memory readings are the load's own cost rather than the Mac's state.
+    struct OwnLoadSettling: Equatable, Sendable {
+        /// When the first load of the window began.
+        var openedAt: Date
+        /// When the load running now began; nil once it finished.
+        var loadStartedAt: Date?
+        /// When the latest load finished; nil while the first is still running.
+        var finishedAt: Date?
+
+        /// When the window closes: `ownLoadSettlingSeconds` after the latest load finished, or
+        /// `maximumOwnLoadSeconds` after a load still running began, and never later than
+        /// `maximumOwnLoadWindowSeconds` after the window opened.
+        var closesAt: Date {
+            let own = loadStartedAt.map { $0.addingTimeInterval(SystemLoadTracker.maximumOwnLoadSeconds) }
+                ?? (finishedAt ?? openedAt).addingTimeInterval(SystemLoadTracker.ownLoadSettlingSeconds)
+            return min(own, openedAt.addingTimeInterval(SystemLoadTracker.maximumOwnLoadWindowSeconds))
+        }
+    }
+
+    /// The settling window open now, if any (`noteOwnLoad`).
+    private(set) var ownLoadSettling: OwnLoadSettling?
+    /// Whether the latest reading was set aside as the cost of Cotabby's own load, for the logs.
+    private(set) var lastReadingWasSetAside = false
 
     init() {}
 
+    /// Cotabby began (`inProgress` true) or finished loading a model of its own: the local llama
+    /// model or memory's embedding model. Called on every change, at the time it happened.
+    ///
+    /// A load opens a settling window unless one is open already, in which case it extends it. On
+    /// opening, two things change, because the load changes the situation the evidence described:
+    /// - The step down's look back starts over, so a heavy reading from before the load can never
+    ///   combine with one after it.
+    /// - The load goes on trial like a recovery does (below a full memory, where there is still a
+    ///   heavier step it can be undone into). Until the window closes the trial runs from its
+    ///   start, so a step down forced during the window (an emergency) still counts as a failure;
+    ///   when it closes the trial restarts from the close, so the failure window and the clock for
+    ///   a recovery that held are both measured from the moment the load's own cost was paid.
+    /// A finish after the window already closed (a load that took longer than
+    /// `maximumOwnLoadSeconds`) changes nothing: such a load gets no settling.
+    mutating func noteOwnLoad(inProgress: Bool, at time: Date) {
+        closeOwnLoadSettlingIfDue(at: time)
+        if inProgress {
+            if var settling = ownLoadSettling {
+                if settling.loadStartedAt == nil { settling.loadStartedAt = time }
+                ownLoadSettling = settling
+            } else {
+                ownLoadSettling = OwnLoadSettling(openedAt: time, loadStartedAt: time)
+                recentReadings.removeAll()
+                if level < .memorySevere { recoveryOnTrialSince = time }
+            }
+        } else if var settling = ownLoadSettling, settling.loadStartedAt != nil {
+            settling.loadStartedAt = nil
+            settling.finishedAt = time
+            ownLoadSettling = settling
+        }
+    }
+
+    /// Closes the settling window once `time` has reached its end, and moves a running trial to
+    /// that end (see `noteOwnLoad`). Called first by every input, so the window closes on the
+    /// first reading or load event at or after its end.
+    private mutating func closeOwnLoadSettlingIfDue(at time: Date) {
+        guard let settling = ownLoadSettling, time >= settling.closesAt else { return }
+        ownLoadSettling = nil
+        // No trial here means a step into a memory step during the window has already judged it.
+        if recoveryOnTrialSince != nil, level < .memorySevere { recoveryOnTrialSince = settling.closesAt }
+    }
+
     /// Folds in one reading and returns the level to act on. `room` says whether the memory
-    /// available covers what each level would load; it only brakes recovery.
+    /// available covers what each level would load; it only brakes recovery. `isEmergency`
+    /// (`SystemLoadPolicy.isEmergency`) keeps a memory reading from being set aside while
+    /// Cotabby's own load settles.
     @discardableResult
-    mutating func record(_ reading: SystemLoadLevel, at time: Date, room: SystemLoadModelRoom = .ample) -> SystemLoadLevel {
+    mutating func record(
+        _ reading: SystemLoadLevel, at time: Date, room: SystemLoadModelRoom = .ample, isEmergency: Bool = false
+    ) -> SystemLoadLevel {
+        closeOwnLoadSettlingIfDue(at: time)
+        lastReadingWasSetAside = false
         if let last = lastReadingAt,
            time < last || time.timeIntervalSince(last) > Self.maximumReadingGapSeconds {
             recentReadings.removeAll()
@@ -298,19 +409,32 @@ nonisolated struct SystemLoadTracker: Equatable, Sendable {
             normalSince = nil
         }
         lastReadingAt = time
-        if reading == .normal {
-            if normalSince == nil { normalSince = time }
-        } else {
-            normalSince = nil
-        }
         if levelSince == nil { levelSince = time }
-        remember(Reading(level: reading, time: time))
         if let since = recoveryOnTrialSince, time.timeIntervalSince(since) >= Self.heldRecoverySeconds {
             // The recovery held: whatever failed before it, the Mac can carry the model now.
             recoveryOnTrialSince = nil
             failedRecoveries = 0
             recoveryCalmSeconds = Self.recoveryWindowSeconds
         }
+
+        // A memory reading while Cotabby's own load settles is that load's cost, not the Mac's
+        // state: neither evidence for a step down nor calm. It breaks the calm runs (the time it
+        // covers was not calm) and is otherwise forgotten. Busy readings (CPU) and emergencies are
+        // recorded as usual: busy unloads nothing, and an emergency is not the load's to excuse.
+        if ownLoadSettling != nil, reading >= .memoryShort, !isEmergency {
+            lastReadingWasSetAside = true
+            normalSince = nil
+            calmSince = nil
+            calmCeiling = .normal
+            return level
+        }
+
+        if reading == .normal {
+            if normalSince == nil { normalSince = time }
+        } else {
+            normalSince = nil
+        }
+        remember(Reading(level: reading, time: time))
 
         // Only a heavy reading can complete the evidence for a step down: on a quiet one the level
         // stays where it is, and a step down then would be a reading late.

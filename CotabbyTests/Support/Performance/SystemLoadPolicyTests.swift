@@ -400,6 +400,184 @@ final class SystemLoadPolicyTests: XCTestCase {
         XCTAssertEqual(tracker.failedRecoveries, 0)
     }
 
+    // MARK: - Settling after Cotabby's own load
+
+    /// Records `levels` 15 s apart from `offset`, each marked as an emergency or not.
+    private func feed(
+        _ tracker: inout SystemLoadTracker, _ levels: [SystemLoadLevel], from offset: TimeInterval, emergency: Bool
+    ) -> SystemLoadLevel {
+        var result = tracker.level
+        for (index, level) in levels.enumerated() {
+            result = tracker.record(level, at: start.addingTimeInterval(offset + Double(index) * 15), isEmergency: emergency)
+        }
+        return result
+    }
+
+    /// A load of Cotabby's own from `begin` to `end` seconds (nil: still loading).
+    private func ownLoad(_ tracker: inout SystemLoadTracker, from begin: TimeInterval, to end: TimeInterval?) {
+        tracker.noteOwnLoad(inProgress: true, at: start.addingTimeInterval(begin))
+        if let end { tracker.noteOwnLoad(inProgress: false, at: start.addingTimeInterval(end)) }
+    }
+
+    /// The launch of build s967: the model loaded from 14 to 20 s, and the kernel compressed at
+    /// 526, 276 and 102 MB/s for the next 40 s to make room for it. That is the load's own cost,
+    /// already paid; it must not unload the model it paid for.
+    func test_memoryReadingsWhileOwnLoadSettlesAreSetAside() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.normal, .busy, .normal, .normal], from: -45)
+        ownLoad(&tracker, from: 0, to: 6) // settles until 51
+        XCTAssertNotNil(tracker.ownLoadSettling)
+        for offset in [15.0, 30, 45] {
+            XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(offset)), .normal)
+            XCTAssertTrue(tracker.lastReadingWasSetAside, "t=\(offset)")
+        }
+        XCTAssertEqual(tracker.record(.normal, at: start.addingTimeInterval(60)), .normal)
+        XCTAssertFalse(tracker.lastReadingWasSetAside)
+        XCTAssertNil(tracker.ownLoadSettling, "45 s after the load the window has closed")
+    }
+
+    /// Set aside means not heavy evidence: after the window, pressure needs its own two readings.
+    func test_setAsideReadingsAreNoEvidenceForAStepDownAfterTheWindow() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: 6)
+        _ = feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 15)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(60)), .normal,
+                       "one fresh heavy reading is not sustained")
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(75)), .memorySevere,
+                       "pressure that outlasts the window steps down by the usual rule")
+    }
+
+    /// The load changed the situation: a heavy reading from before it does not combine with one
+    /// after its window, even when both are still within the look back.
+    func test_readingsFromBeforeTheLoadDoNotCombineWithReadingsAfterIt() {
+        var tracker = SystemLoadTracker()
+        XCTAssertEqual(tracker.record(.memorySevere, at: start), .normal)
+        ownLoad(&tracker, from: 1, to: 2) // settles until 47
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(50)), .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(65)), .memorySevere)
+    }
+
+    /// Set aside also means not calm: the time the readings cover does not count toward recovery.
+    func test_setAsideReadingsBreakTheCalmARecoveryNeeds() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.memoryShort, .memoryShort], from: 0)
+        _ = feed(&tracker, Array(repeating: .normal, count: 15), from: 30) // calm from 30 to 240
+        ownLoad(&tracker, from: 241, to: 245) // settles until 290
+        _ = feed(&tracker, [.memorySevere, .memorySevere], from: 255)
+        XCTAssertEqual(tracker.level, .memoryShort)
+        // Calm again from 285: without the break, 300 s from 30 would recover at 330.
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 20), from: 285), .memoryShort)
+        XCTAssertEqual(feed(&tracker, [.normal], from: 585), .normal, "300 s after the calm resumed")
+    }
+
+    /// Readings that only say the CPU is busy are not set aside: busy unloads nothing.
+    func test_busyReadingsStillCountWhileOwnLoadSettles() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: 6)
+        XCTAssertEqual(feed(&tracker, [.busy, .busy], from: 15), .busy)
+        XCTAssertFalse(tracker.lastReadingWasSetAside)
+    }
+
+    /// Swapping to disk at the severe rate is an emergency whatever caused it: it steps down by the
+    /// usual rule even while the load settles.
+    func test_anEmergencyStepsDownWhileOwnLoadSettles() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: 6)
+        XCTAssertEqual(feed(&tracker, [.memorySevere], from: 15, emergency: true), .normal)
+        XCTAssertFalse(tracker.lastReadingWasSetAside)
+        XCTAssertEqual(feed(&tracker, [.memorySevere], from: 30, emergency: true), .memorySevere)
+    }
+
+    /// A load still running a minute after it began stops shielding the readings, and finishing
+    /// later does not open a new window.
+    func test_aLoadThatTakesTooLongStopsBeingSetAside() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: nil)
+        _ = feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 15)
+        XCTAssertEqual(tracker.level, .normal)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(60)), .normal)
+        XCTAssertFalse(tracker.lastReadingWasSetAside, "60 s after the load began")
+        tracker.noteOwnLoad(inProgress: false, at: start.addingTimeInterval(70))
+        XCTAssertNil(tracker.ownLoadSettling)
+        XCTAssertEqual(tracker.record(.memorySevere, at: start.addingTimeInterval(75)), .memorySevere)
+    }
+
+    /// Loads in a row extend one window, never past its bound from the first load.
+    func test_aWindowIsBoundedEvenWhenLoadsFollowEachOther() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: 10)
+        ownLoad(&tracker, from: 50, to: nil) // alone it would be shielded until 110
+        tracker.record(.memorySevere, at: start.addingTimeInterval(100))
+        XCTAssertTrue(tracker.lastReadingWasSetAside)
+        tracker.record(.memorySevere, at: start.addingTimeInterval(106))
+        XCTAssertFalse(tracker.lastReadingWasSetAside, "the bound: 105 s from the first load")
+    }
+
+    /// The launch load goes on trial like a recovery: pressure that begins within 120 s of its
+    /// window closing undoes it and doubles the calm the first recovery needs.
+    func test_theLaunchLoadIsOnTrialFromTheEndOfItsWindow() {
+        var tracker = SystemLoadTracker()
+        _ = feed(&tracker, [.normal, .normal], from: -30)
+        ownLoad(&tracker, from: 0, to: 6) // settles until 51
+        _ = feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 15)
+        XCTAssertEqual(feed(&tracker, [.normal, .normal, .memorySevere, .memorySevere], from: 60), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 1, "pressure from 90 s, 39 s after the window closed")
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600)
+    }
+
+    /// A recovery's trial runs from the end of its load's window: pressure 165 s after the
+    /// recovery but 112 s after the window is still the reload's doing.
+    func test_aRecoveryTrialIsMeasuredFromTheEndOfTheLoadWindow() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker) // recovered at 330
+        ownLoad(&tracker, from: 331, to: 338) // settles until 383
+        _ = feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 345)
+        XCTAssertEqual(tracker.level, .normal)
+        _ = feed(&tracker, Array(repeating: .normal, count: 7), from: 390) // to 480
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 495), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 1)
+    }
+
+    func test_pressureWellAfterTheLoadWindowIsNotAFailedTrial() {
+        var tracker = SystemLoadTracker()
+        recoverFromSevereOnce(&tracker)
+        ownLoad(&tracker, from: 331, to: 338) // settles until 383
+        _ = feed(&tracker, Array(repeating: .normal, count: 9), from: 390) // to 510
+        XCTAssertEqual(feed(&tracker, [.memorySevere, .memorySevere], from: 525), .memorySevere)
+        XCTAssertEqual(tracker.failedRecoveries, 0, "pressure 142 s after the window closed")
+    }
+
+    /// The overnight cycle with the load seen: the reload's burst is set aside, the recovery holds,
+    /// and the backoff from an earlier failure clears 900 s after the window, not the recovery.
+    func test_aRecoveryWhoseOwnLoadBurstIsSetAsideHoldsAndClearsTheBackoff() {
+        var tracker = SystemLoadTracker()
+        recoverAfterOneFailedRecovery(&tracker) // recovered at 975, calm needed 600
+        ownLoad(&tracker, from: 976, to: 983) // settles until 1,028
+        _ = feed(&tracker, [.memorySevere, .memorySevere, .memorySevere], from: 990)
+        XCTAssertEqual(feed(&tracker, Array(repeating: .normal, count: 60), from: 1_035), .normal) // to 1,920
+        XCTAssertEqual(tracker.failedRecoveries, 1)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 600, "held 892 s since the window closed: not yet")
+        XCTAssertEqual(feed(&tracker, [.normal], from: 1_935), .normal)
+        XCTAssertEqual(tracker.recoveryCalmSeconds, 300)
+        XCTAssertEqual(tracker.failedRecoveries, 0)
+    }
+
+    func test_resetForgetsTheSettlingWindow() {
+        var tracker = SystemLoadTracker()
+        ownLoad(&tracker, from: 0, to: nil)
+        tracker.reset()
+        XCTAssertNil(tracker.ownLoadSettling)
+        _ = feed(&tracker, [.memorySevere], from: 15)
+        XCTAssertFalse(tracker.lastReadingWasSetAside)
+    }
+
+    func test_onlySwappingAtTheSevereRateIsAnEmergency() {
+        XCTAssertTrue(SystemLoadPolicy.isEmergency(measurement(compressorShare: 0.4, compressionMBps: 0, swapoutMBps: 24)))
+        XCTAssertFalse(SystemLoadPolicy.isEmergency(measurement(compressorShare: 0.4, compressionMBps: 500, swapoutMBps: 10)),
+                       "compression alone, however fast, is not")
+        XCTAssertFalse(SystemLoadPolicy.isEmergency(measurement(swapoutMBps: nil)))
+    }
+
     // MARK: - Room for the model (a brake on recovery only)
 
     private func feedWithoutRoom(
