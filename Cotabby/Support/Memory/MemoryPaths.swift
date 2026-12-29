@@ -8,7 +8,8 @@ import Foundation
 ///
 /// ```
 /// Memory/
-///   data/          config.json and messages.sqlite (the encrypted store, vectors included)  (0700)
+///   data/          config.json and messages.sqlite (the encrypted store, vectors included; the
+///                  keyword index is only ever in memory)  (0700)
 ///   Models/        the embedding model (kept apart from completion models, so it is never
 ///                  offered as one)
 /// ```

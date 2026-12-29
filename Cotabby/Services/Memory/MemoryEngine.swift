@@ -10,7 +10,9 @@ import Logging
 ///   retention, mail quote stripping, secret scrubbing), then the encrypted `MemoryStore`.
 /// - **Indexing**: a background loop embeds stored messages with `EmbeddingCore` (llama.cpp) when
 ///   `EmbeddingSchedulePolicy` allows it, newest first, persisting each vector as it is computed so
-///   an interrupted run resumes where it stopped, and keeps `FlatVectorIndex` in step.
+///   an interrupted run resumes where it stopped, and keeps `FlatVectorIndex` in step. A second
+///   task fills `KeywordIndex` from the stored messages once per launch, as nothing about their
+///   words is kept on disk.
 /// - **Search**: the scope rule suggestions rely on (this conversation, then conversations with
 ///   exactly the same people, never a guess on an ambiguous title), the wider search answers use
 ///   (any conversation of the sources the user marked for answers, plus the one being answered),
@@ -59,6 +61,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private let store: MemoryStore
     private let embedding: any PassageEmbedding
     private let index = FlatVectorIndex(dimensions: 0)
+    /// The words of every stored message. Unlike `index` it depends on neither the model nor how
+    /// passages are cut, so it stays when those change. Internal for the tests of its build.
+    let keywords = KeywordIndex()
     private let conditions: @Sendable () async -> EmbeddingSchedulePolicy.Conditions
     /// The clock retention goes by (a test moves it instead of waiting).
     private let now: @Sendable () -> Date
@@ -93,6 +98,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private var dataGenerationValue: UInt64 = 0
 
     private var indexingTask: Task<Void, Never>?
+    private var keywordTask: Task<Void, Never>?
     /// Set once the engine is being stopped: a sync still holding it must not write any more.
     private let stoppedLock = NSLock()
     private var stopped = false
@@ -109,6 +115,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// Embedded after a message fails by itself, to tell a bad message from a failing model: a text
     /// any working model manages.
     static let probeText = "Hello, how are you?"
+    /// Messages read per page while the keyword index is built: `writeLock` is held for one page,
+    /// some tens of milliseconds.
+    static let messagesPerKeywordPage = 500
     /// How often a running engine removes what has passed the retention limit since it started.
     static let retentionPurgeInterval: TimeInterval = 6 * 3600
 
@@ -142,10 +151,18 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             log("record ids are keyed now: \(migration.legacyRecords) stored messages keep their rows and are renamed "
                 + "as they are read again; reading \(migration.rereadSources.joined(separator: ", ")) again once")
         }
+        switch store.keywordTableRemoval {
+        case .nothingToDo: break
+        case .reclaimedSpace:
+            log("removed the keyword tables earlier builds kept on disk; the store is \(databaseBytes() / 1_000_000) MB now")
+        case .spaceNotReclaimed(let reason):
+            log("removed the keyword tables earlier builds kept on disk, but could not shrink the store yet: \(reason)")
+        }
     }
 
     deinit {
         indexingTask?.cancel()
+        keywordTask?.cancel()
     }
 
     /// Changes whenever stored messages are removed, replaced or moved, or the settings change
@@ -180,7 +197,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     // MARK: - Lifecycle
 
-    /// Loads the embedding model and the index, applies retention, and starts background indexing.
+    /// Loads the embedding model and the vector index, applies retention, and starts background
+    /// indexing and the keyword index's build.
     func start() throws {
         try embedding.load(modelPath: modelPath)
         if try store.invalidateVectors(notMadeBy: modelIdentifier) > 0 {
@@ -198,12 +216,18 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         indexingTask = Task.detached(priority: .utility) { [weak self] in
             await self?.indexingLoop()
         }
+        keywordTask?.cancel()
+        keywordTask = Task.detached(priority: .utility) { [weak self] in
+            await self?.buildKeywordIndex()
+        }
     }
 
     func stop() {
         markStopped()
         indexingTask?.cancel()
         indexingTask = nil
+        keywordTask?.cancel()
+        keywordTask = nil
         embedding.unload()
     }
 
@@ -249,17 +273,74 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         refreshIndexStatus()
     }
 
-    /// Reports what the index and the store hold now. Read before `updateStatus`, which must not
-    /// wait for the index's lock (a search can hold it for a while) with the status lock taken.
+    /// Fills the keyword index from the stored messages, then marks it ready; until then scoped
+    /// searches decrypt and rank instead, and wider ones have no keyword side. Its own task, not a
+    /// part of `start`, because splitting every message into words takes seconds.
+    private func buildKeywordIndex() async {
+        guard !keywords.isReady else { return }
+        let started = Date()
+        var next: Int64? = 0
+        var hasFailed = false
+        while let rowID = next, !Task.isCancelled {
+            do {
+                next = try addKeywordPage(after: rowID)
+                // A real pause, not only a yield: the lock goes to whoever asks first, and a loop that
+                // takes it straight back can keep a waiting sync out for the whole build.
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            } catch {
+                if !hasFailed { log("building the keyword index failed, trying again: \(error.localizedDescription)") }
+                hasFailed = true
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+        }
+        guard next == nil else { return }  // Stopped.
+        let documents = keywords.documentCount
+        let bytes = keywords.byteSize
+        updateStatus { status in
+            status.keywordIndexReady = true
+            status.keywordBytes = bytes
+        }
+        wakeIndexing()  // So the activity line stops saying it is being prepared.
+        log("keyword index ready: \(documents) messages, \(bytes / 1_000_000) MB, in "
+            + String(format: "%.1f s", Date().timeIntervalSince(started)))
+    }
+
+    /// Adds one page of stored messages to the keyword index; after the last one, marks it ready.
+    /// Returns where the next page starts, nil after the last. Internal so tests can stop between pages.
+    ///
+    /// Holds `writeLock` from reading the page until it is in the index. Everything that stores or
+    /// removes messages changes the store and this index under the same lock, so a message on the
+    /// page cannot be deleted or edited in between, and then come back from the page's older copy.
+    /// A change between two pages needs nothing more: what was removed is not read any more, and
+    /// what was stored or edited is in the index already, up to date, and is left alone here.
+    func addKeywordPage(after rowID: Int64, limit: Int = messagesPerKeywordPage) throws -> Int64? {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        // Splitting text into words makes many temporary Foundation objects; they go with each page.
+        return try autoreleasepool {
+            let page = try store.keywordPage(after: rowID, limit: limit)
+            for message in page.messages where !keywords.contains(recordID: message.recordID) {
+                keywords.upsert(recordID: message.recordID, source: message.source,
+                                conversationKey: message.conversationKey, text: message.text)
+            }
+            if page.nextRowID == nil { keywords.markReady() }
+            return page.nextRowID
+        }
+    }
+
+    /// Reports what the indexes and the store hold now. Read before `updateStatus`, which must not
+    /// wait for an index's lock (a search can hold it for a while) with the status lock taken.
     private func refreshIndexStatus() {
         let passages = index.count
         let vectorBytes = index.byteSize
         let dimensions = index.dimensions
+        let keywordBytes = keywords.byteSize
         let databaseBytes = databaseBytes()
         updateStatus { status in
             status.passages = passages
             status.vectorBytes = vectorBytes
             status.dimensions = dimensions
+            status.keywordBytes = keywordBytes
             status.databaseBytes = databaseBytes
         }
     }
@@ -306,12 +387,13 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             if !old.isEmpty, (settings.options[Self.folderOption] ?? "") != old {
                 try store.deleteSource(id)
                 index.remove(source: id)
+                keywords.remove(source: id)
                 refreshIndexStatus()
             }
         }
         if after.index.chunkSize != before.index.chunkSize || after.index.chunkOverlap != before.index.chunkOverlap {
             try store.resetIndex()
-            index.removeAll()
+            index.removeAll()  // Only the vectors: words do not depend on passages.
             refreshIndexStatus()
         }
         wakeIndexing()
@@ -381,6 +463,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         defer { writeLock.unlock() }
         try store.deleteSource(source)
         index.remove(source: source)
+        keywords.remove(source: source)
         refreshIndexStatus()
         bumpDataGeneration()
     }
@@ -396,14 +479,19 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         wakeIndexing()
     }
 
-    /// Forgets every message, vector and cursor. Settings stay.
+    /// Forgets every message, vector and cursor. Settings stay. Throws when the store's file could
+    /// not be shrunk, although everything is deleted by then.
     func deleteEverything() throws {
         writeLock.lock()
         defer { writeLock.unlock() }
         try store.deleteEverything()
         index.removeAll()
-        refreshIndexStatus()
+        keywords.removeAll()
         bumpDataGeneration()
+        // Last, since it can fail (it needs free disk): the messages are gone from the store either
+        // way, and must be gone from memory and from every cache too.
+        defer { refreshIndexStatus() }
+        try store.reclaimSpace()
     }
 
     // MARK: - Ingest
@@ -456,9 +544,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         var adoptedLegacyRecords = 0
         // Short transactions, so a search never waits behind a whole sync.
         for start in stride(from: 0, to: kept.count, by: 200) {
-            let result = try store.upsert(source: source, records: Array(kept[start..<min(start + 200, kept.count)]))
+            let batch = Array(kept[start..<min(start + 200, kept.count)])
+            let result = try store.upsert(source: source, records: batch)
             stored += result.changed
             index.remove(recordIDs: Set(result.replacedRecordIDs + result.legacyRecordIDs))
+            indexKeywords(source: source, batch: batch, result: result)
             // Rows renamed from a legacy record id keep their vectors: the index takes them under
             // the new id (a renamed message that also changed has none left, and is indexed again).
             if !result.adoptedRecordIDs.isEmpty {
@@ -476,13 +566,39 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             let removed = try store.removeRecords(source: source, inConversations: completeConversations, notIn: kept)
             if !removed.isEmpty {
                 index.remove(recordIDs: Set(removed))
+                keywords.remove(recordIDs: Set(removed))
                 bumpDataGeneration()
             }
         }
         if adoptedLegacyRecords > 0 { log("\(source): \(adoptedLegacyRecords) messages moved to keyed record ids") }
-        updateStatus { $0.databaseBytes = self.databaseBytes() }
+        let keywordBytes = keywords.byteSize
+        let databaseBytes = databaseBytes()
+        updateStatus { status in
+            status.keywordBytes = keywordBytes
+            status.databaseBytes = databaseBytes
+        }
         if stored > 0 { wakeIndexing() }
         return IngestResult(stored: stored, dropped: dropped)
+    }
+
+    /// Brings the keyword index in step with an upsert, so a message is findable by its words as
+    /// soon as it is stored; its vectors follow when indexing reaches it. The caller holds `writeLock`.
+    private func indexKeywords(source: String, batch: [MemoryIngestRecord], result: MemoryStore.UpsertResult) {
+        keywords.remove(recordIDs: Set(result.legacyRecordIDs))
+        // A renamed row has to be added under its new id even when its text did not change.
+        let recordIDs = Set(result.changedRecordIDs + result.adoptedRecordIDs)
+        guard !recordIDs.isEmpty else { return }
+        // A batch may hold a message twice; the store keeps the later one, and so does this.
+        var records: [String: MemoryIngestRecord] = [:]
+        for record in batch { records[store.recordID(source: source, sourceMessageID: record.sourceMessageID)] = record }
+        for recordID in recordIDs {
+            guard let record = records[recordID] else { continue }
+            keywords.upsert(
+                recordID: recordID, source: source,
+                conversationKey: store.conversationKey(source: source, conversationID: record.conversationID),
+                text: MemoryStore.searchableText(record.text, subject: record.subject)
+            )
+        }
     }
 
     /// Whether a never-remember entry covers this conversation. Also by the id an earlier build gave
@@ -520,13 +636,14 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         if !removed.isEmpty {
             bumpDataGeneration()
             index.remove(recordIDs: Set(removed))
+            keywords.remove(recordIDs: Set(removed))
             refreshIndexStatus()
         }
         return removed.count
     }
 
     /// Removes what the privacy settings no longer allow (never-remember entries, messages past the
-    /// retention limit) from the store and, by record id, from the index. The caller holds `writeLock`.
+    /// retention limit) from the store and, by record id, from the indexes. The caller holds `writeLock`.
     private func purgeForPrivacy() throws {
         let privacy = configuration.privacy
         try purge(excludedConversations: privacy.excludedConversations, excludedParticipants: privacy.excludedParticipants)
@@ -541,6 +658,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         )
         guard !removed.isEmpty else { return }
         index.remove(recordIDs: Set(removed))
+        keywords.remove(recordIDs: Set(removed))
         bumpDataGeneration()
         refreshIndexStatus()
         log("purged \(removed.count) messages for privacy settings")
@@ -598,7 +716,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                     status.pendingMessages = pending
                     status.setAsideMessages = setAside
                     status.isIndexing = false
-                    status.activity = pending == 0 ? "Up to date" : reason
+                    status.activity = Self.restingActivity(status, otherwise: pending == 0 ? "Up to date" : reason)
                 }
                 // Sleep up to 30 s, waking early when new messages arrive.
                 for _ in 0..<30 where !Task.isCancelled {
@@ -625,15 +743,16 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 let dimensions = index.dimensions
                 let databaseBytes = databaseBytes()
                 updateStatus { status in
+                    status.passages = passages
+                    status.vectorBytes = vectorBytes
+                    status.dimensions = dimensions
+                    status.databaseBytes = databaseBytes
                     status.pendingMessages = remaining
                     status.setAsideMessages = setAside
                     status.isIndexing = remaining > 0
-                    status.passages = passages
-                    status.vectorBytes = vectorBytes
                     status.passagesPerSecond = elapsed > 1 ? Double(embeddedThisRun) / elapsed : status.passagesPerSecond
-                    status.dimensions = dimensions
-                    status.databaseBytes = databaseBytes
-                    status.activity = remaining > 0 ? "Indexing: \(remaining) messages to go" : "Up to date"
+                    status.activity = remaining > 0 ? "Indexing: \(remaining) messages to go"
+                        : Self.restingActivity(status, otherwise: "Up to date")
                 }
                 if failed || (embedded == 0 && remaining >= pending) {
                     // The step failed, or nothing moved: the next one would likely find the same,
@@ -644,6 +763,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// What the pane says while nothing is being embedded.
+    private static func restingActivity(_ status: MemoryEngineStatus, otherwise: String) -> String {
+        status.keywordIndexReady ? otherwise : "Preparing keyword search"
     }
 
     /// One passage to embed: which message of the step it came from, its stored id, and its text.
@@ -749,8 +873,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     ) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
-        // Only messages unchanged since they were read are saved (an edit during the step keeps
-        // its new terms and stays pending).
+        // Only messages unchanged since they were read are saved (one edited during the step
+        // stays pending).
         let saved = try store.saveIndexEntries(entries, model: modelIdentifier)
         index.upsert(entries.filter { saved.contains($0.message.recordID) }.flatMap { entry in
             entry.passages.map {
@@ -785,7 +909,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             let wanted = scope.sources.isEmpty ? enabled : enabled.intersection(scope.sources)
             let hits = hybrid(query: trimmed, task: .conversationContext, topK: topK,
                               filter: .sources(wanted),
-                              keyword: { try self.store.taggedKeywordSearch(query: trimmed, sources: Array(wanted), limit: topK * 3) })
+                              keyword: { self.keywordRecordIDs(query: trimmed, sources: wanted, limit: topK * 3) })
             return result("global", nil, hits, started)
         }
 
@@ -834,9 +958,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 excludingRecordIDs: excludingRecordIDs
             ),
             keyword: {
-                var ids = try self.store.taggedKeywordSearch(query: question, sources: Array(allowedSources), limit: topK * 3)
+                var ids = self.keywordRecordIDs(query: question, sources: allowedSources, limit: topK * 3)
                 if let currentKey, enabled.contains(currentKey.source) {
-                    ids += try self.store.keywordSearch(query: question, conversations: [currentKey], limit: topK).map(\.recordID)
+                    ids += try self.keywordRecordIDs(query: question, conversations: [currentKey], limit: topK)
                 }
                 return ids.filter { !excludingRecordIDs.contains($0) }
             },
@@ -898,8 +1022,27 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             filter: .conversations(conversations.map {
                 MemoryConversationReference(source: $0.source, conversationKey: $0.conversationKey)
             }),
-            keyword: { try self.store.keywordSearch(query: query, conversations: conversations, limit: topK * 3).map(\.recordID) }
+            keyword: { try self.keywordRecordIDs(query: query, conversations: conversations, limit: topK * 3) }
         )
+    }
+
+    /// The keyword ranking of the given conversations' messages. Until the index is built, their
+    /// recent messages are decrypted and ranked: few enough for that, unlike whole sources.
+    private func keywordRecordIDs(
+        query: String, conversations: [(source: String, conversationKey: String)], limit: Int
+    ) throws -> [String] {
+        guard keywords.isReady else {
+            return try store.keywordSearch(query: query, conversations: conversations, limit: limit).map(\.recordID)
+        }
+        return keywords.search(query: query, conversations: conversations.map {
+            MemoryConversationReference(source: $0.source, conversationKey: $0.conversationKey)
+        }, limit: limit)
+    }
+
+    /// The keyword ranking of whole sources. Nothing until the index is built: ranking a part of
+    /// the messages would pass off the wrong ones as the best.
+    private func keywordRecordIDs(query: String, sources: Set<String>, limit: Int) -> [String] {
+        keywords.isReady ? keywords.search(query: query, sources: Array(sources), limit: limit) : []
     }
 
     /// Vector and keyword rankings, fused. The vector side is filtered before scoring, so nothing

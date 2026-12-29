@@ -13,7 +13,9 @@ import XCTest
 ///   or stray participant behind;
 /// - a message the source no longer has (an old Teams month) stays, and is renamed if read later;
 /// - the memory switch moves from `cotabbyMemoryServiceEnabled` to `cotabbyMemoryEnabled`, the
-///   settings file keeps every answer setting, and the store's paths are the ones earlier builds used.
+///   settings file keeps every answer setting, and the store's paths are the ones earlier builds used;
+/// - the keyword tables (HMAC tags of every word) are dropped and their space reclaimed, whatever
+///   point an earlier attempt was interrupted at, with every message, vector and cursor kept.
 ///
 /// The fixture is a store written through `MemoryStore` and then given the shape the earlier code
 /// left on disk with plain SQL (its record ids, `legacyRecordID`, and no `record_ids` mark), since
@@ -113,10 +115,9 @@ final class MemoryLegacyMigrationTests: XCTestCase {
                     UPDATE vectors SET record_id = '\(legacy)', passage_id = '\(legacy)' || substr(passage_id, \(keyed.count + 1))
                     WHERE record_id = '\(keyed)'
                     """)
-                try database.exec("UPDATE terms SET record_id = '\(legacy)' WHERE record_id = '\(keyed)'")
-                try database.exec("UPDATE term_documents SET record_id = '\(legacy)' WHERE record_id = '\(keyed)'")
             }
         }
+        try addKeywordTables(to: database)
         // The earlier rule also made a mail sender's display name a participant of the thread.
         let thread = store.conversationKey(source: "apple_mail", conversationID: "7")
         let name = ParticipantNormalizer.normalize("Ayşe Yılmaz")
@@ -128,7 +129,189 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         try database.exec("DELETE FROM meta WHERE key = 'record_ids'")
     }
 
-    // MARK: - Tests
+    /// The keyword tables as earlier builds had them, with rows for every message, and no mark that
+    /// they were ever removed.
+    private func addKeywordTables(to database: RawDatabase, termsPerMessage: Int = 400) throws {
+        try database.exec("""
+            CREATE TABLE terms (tag TEXT NOT NULL, record_id TEXT NOT NULL, tf INTEGER NOT NULL,
+                                PRIMARY KEY (tag, record_id)) WITHOUT ROWID;
+            CREATE INDEX terms_record ON terms(record_id);
+            CREATE TABLE term_documents (record_id TEXT PRIMARY KEY, source TEXT NOT NULL, length INTEGER NOT NULL);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(termsPerMessage))
+            INSERT INTO terms SELECT 'oldtermtag' || i, record_id, 1 FROM messages, n;
+            INSERT INTO term_documents SELECT record_id, source, \(termsPerMessage) FROM messages;
+            DELETE FROM meta WHERE key IN ('keyword_index', 'vacuum_pending');
+            """)
+    }
+
+    // MARK: - Keyword tables
+
+    /// Everything in the store that is not about keywords, as one string per table.
+    private func contents() throws -> [String: String] {
+        let database = try MemoryDatabase(path: storeURL.path)
+        var contents: [String: String] = [:]
+        for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors"] {
+            let rows = try database.rows("SELECT * FROM \(table)").map { row in
+                row.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.data?.base64EncodedString() ?? "\($0.value)")" }.joined(separator: ",")
+            }
+            contents[table] = rows.sorted().joined(separator: "\n")
+        }
+        return contents
+    }
+
+    private func assertNoKeywordTables(pending: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+        let database = try RawDatabase(storeURL)
+        defer { database.close() }
+        XCTAssertEqual(try database.count("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%term%'"), 0, file: file, line: line)
+        XCTAssertEqual(try database.count("SELECT COUNT(*) FROM meta WHERE key = 'keyword_index'"), 1, file: file, line: line)
+        XCTAssertEqual(try database.count("SELECT COUNT(*) FROM meta WHERE key = 'vacuum_pending'"), pending, file: file, line: line)
+    }
+
+    private func fileSize() throws -> Int {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: storeURL.path)[.size] as? Int)
+    }
+
+    /// A store of today with its record ids already keyed, and the keyword tables put back.
+    private func writeStoreWithKeywordTables() throws {
+        do {
+            let store = try openStore()
+            try store.upsert(source: "teams", records: teams)
+            try store.upsert(source: "apple_mail", records: oldMail)
+            let messages = try store.unindexedMessages(sources: ["teams"], limit: 10)
+            try store.saveIndexEntries(messages.map { ($0, [($0.recordID, [UInt16](repeating: 15360, count: 4))]) }, model: "model@1")
+            try store.setAside(recordIDs: [store.recordID(source: "apple_mail", sourceMessageID: "101")])
+            try store.setCursor("12", source: "teams")
+            try store.setChecked(source: "teams", at: Date(timeIntervalSince1970: 100))
+        }
+        let database = try RawDatabase(storeURL)
+        defer { database.close() }
+        try addKeywordTables(to: database, termsPerMessage: 5000)
+        try database.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    func test_theKeywordTablesAreDroppedAndNothingElseIs() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        let sizeBefore = try fileSize()
+        do {
+            let store = try openStore()
+            XCTAssertEqual(store.keywordTableRemoval, .reclaimedSpace)
+            XCTAssertEqual(try store.sourceStats("teams").pending, 0)
+            XCTAssertEqual(try store.setAsideCount(sources: ["apple_mail"]), 1)
+            XCTAssertEqual(try store.cursor(source: "teams"), "12")
+        }
+        try assertNoKeywordTables(pending: 0)
+        XCTAssertEqual(try contents(), before)
+        XCTAssertLessThan(try fileSize(), sizeBefore / 4, "the space is given back")
+        for suffix in ["", "-wal"] {
+            guard let data = FileManager.default.contents(atPath: storeURL.path + suffix) else { continue }
+            XCTAssertNil(data.range(of: Data("oldtermtag".utf8)), "a tag is left in the store\(suffix)")
+        }
+
+        XCTAssertEqual(try openStore().keywordTableRemoval, .nothingToDo, "opening again is a no-op")
+        XCTAssertEqual(try contents(), before)
+    }
+
+    /// Stopped after the drop was committed and before the VACUUM (or its mark) was: the next open
+    /// finishes, the tables being gone already.
+    func test_aKeywordTableRemovalInterruptedBeforeTheVacuumIsFinishedLater() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        let sizeBefore = try fileSize()
+        do {
+            let database = try RawDatabase(storeURL)
+            defer { database.close() }
+            try database.exec("""
+                BEGIN; DROP TABLE terms; DROP TABLE term_documents;
+                INSERT INTO meta(key, value) VALUES ('keyword_index', x'00'), ('vacuum_pending', x'31'); COMMIT;
+                """)
+        }
+        XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
+        try assertNoKeywordTables(pending: 0)
+        XCTAssertEqual(try contents(), before)
+        XCTAssertLessThan(try fileSize(), sizeBefore / 4)
+        XCTAssertEqual(try openStore().keywordTableRemoval, .nothingToDo)
+    }
+
+    /// A VACUUM that fails leaves a store that opens and works; the next open tries again.
+    func test_aFailedVacuumDoesNotKeepTheStoreFromOpening() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        let database = try RawDatabase(storeURL)
+        try database.makeVacuumFail()
+        for _ in 0..<2 {
+            let store = try openStore()
+            guard case .spaceNotReclaimed(let reason) = store.keywordTableRemoval else { return XCTFail("the VACUUM should have failed") }
+            XCTAssertTrue(reason.contains(RawDatabase.functionName), reason)
+            try assertNoKeywordTables(pending: 1)
+            XCTAssertEqual(try contents(), before)
+        }
+        try database.letVacuumSucceed()
+        database.close()
+        XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
+        try assertNoKeywordTables(pending: 0)
+        XCTAssertEqual(try contents(), before)
+    }
+
+    /// Going back to an earlier build creates and fills the tables again; coming forward drops them
+    /// again, although the store already has the mark.
+    func test_keywordTablesAnEarlierBuildPutBackAreDroppedAgain() throws {
+        _ = try openStore()
+        try writeStoreWithKeywordTables()
+        do {
+            let database = try RawDatabase(storeURL)
+            defer { database.close() }
+            try database.exec("INSERT INTO meta(key, value) VALUES ('keyword_index', x'00')")
+        }
+        let before = try contents()
+        XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
+        try assertNoKeywordTables(pending: 0)
+        XCTAssertEqual(try contents(), before)
+    }
+
+    func test_aNewStoreHasNoKeywordTablesToRemove() throws {
+        XCTAssertEqual(try openStore().keywordTableRemoval, .nothingToDo)
+        try assertNoKeywordTables(pending: 0)
+    }
+
+    /// When the file cannot be shrunk, "Delete All" still empties memory: the error is reported, but
+    /// the indexes and the caches' generation follow what was deleted.
+    func test_deletingEverythingEmptiesTheIndexesEvenWhenTheVacuumFails() throws {
+        let engine = try MemoryEngine(
+            paths: MemoryEngine.Paths(dataDirectory: directory), rootKey: key,
+            modelURL: directory.appendingPathComponent("none.gguf"),
+            conditions: {
+                EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
+                                                   userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
+            },
+            embedding: StillEmbedder()
+        )
+        try engine.updateConfiguration { $0.sources["teams"] = MemorySourceSettings(enabled: true) }
+        do {
+            // One message with a vector, so that loading the engine puts something in both indexes.
+            let store = try openStore()
+            try store.upsert(source: "teams", records: [record("1", "chat", "the release moved", title: "Sam", participants: [], at: Date().timeIntervalSince1970)])
+            let message = try XCTUnwrap(try store.unindexedMessages(sources: ["teams"], limit: 1).first)
+            try store.saveIndexEntries([(message, [(message.recordID, HalfPrecision.encode([1, 0, 0, 0]))])], model: engine.modelIdentifier)
+        }
+        try engine.start()
+        defer { engine.stop() }
+        XCTAssertEqual(engine.status.passages, 1)
+        XCTAssertNil(try engine.addKeywordPage(after: 0))
+        XCTAssertEqual(engine.keywords.documentCount, 1)
+
+        let database = try RawDatabase(storeURL)
+        defer { database.close() }
+        try database.makeVacuumFail()
+        let generation = engine.dataGeneration
+        XCTAssertThrowsError(try engine.deleteEverything())
+        XCTAssertEqual(try database.count("SELECT COUNT(*) FROM messages"), 0)
+        XCTAssertEqual(engine.status.passages, 0)
+        XCTAssertEqual(engine.keywords.documentCount, 0)
+        XCTAssertEqual(engine.dataGeneration, generation + 2, "before the removal and after")
+    }
+
+    // MARK: - Record ids
 
     /// The id earlier builds derived, as their own known-answer test pinned it.
     func test_theLegacyRecordIDIsTheOneEarlierBuildsWrote() throws {
@@ -252,8 +435,15 @@ final class MemoryLegacyMigrationTests: XCTestCase {
             $0.privacy.retentionDays = 0
         }
         XCTAssertNil(engine.cursor(source: "whatsapp"), "read again from the start")
+        // The keyword index is built from the rows under their legacy ids; the renames follow.
+        XCTAssertNil(try engine.addKeywordPage(after: 0))
+        let legacy = MemoryStore.legacyRecordID(source: "whatsapp", sourceMessageID: "w1")
+        XCTAssertEqual(engine.keywords.search(query: "station", sources: ["whatsapp"], limit: 5), [legacy])
         try engine.ingest(source: "whatsapp", records: oldWhatsApp, cursor: "2")
         try engine.ingest(source: "whatsapp", records: oldWhatsApp, cursor: "2")
+        let keyed = try openStore().recordID(source: "whatsapp", sourceMessageID: "w1")
+        XCTAssertEqual(engine.keywords.search(query: "station", sources: ["whatsapp"], limit: 5), [keyed])
+        XCTAssertEqual(engine.keywords.documentCount, 7)
         XCTAssertEqual(engine.sources().first { $0.id == "whatsapp" }?.stats.messages, 2)
         var scope = MemoryEngine.Scope()
         scope.title = "Ayşe"
@@ -445,6 +635,14 @@ private struct FixedKeyStore: TypingHistoryKeyStore {
     func deleteKey() throws {}
 }
 
+/// An embedding model that never manages anything: indexing waits, and the test's vectors stay as they are.
+private final class StillEmbedder: PassageEmbedding, @unchecked Sendable {
+    func load(modelPath: String) throws {}
+    func unload() {}
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
+    func embedPassages(_ texts: [String]) throws -> [[Float]] { throw EmbeddingCore.EmbeddingError.notLoaded }
+}
+
 /// The fixture's direct line to the SQLite file, standing in for what the earlier code wrote.
 private final class RawDatabase {
     private var handle: OpaquePointer?
@@ -457,6 +655,20 @@ private final class RawDatabase {
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
             throw NSError(domain: "sqlite", code: 2, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(handle))])
         }
+    }
+
+    static let functionName = "known_only_to_the_fixture"
+
+    /// Makes every VACUUM by another connection fail, and nothing else: it recreates each index, and
+    /// this one (on a table of its own) uses a function only this connection has.
+    func makeVacuumFail() throws {
+        sqlite3_create_function_v2(handle, Self.functionName, 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil,
+                                   { context, _, _ in sqlite3_result_int(context, 1) }, nil, nil, nil)
+        try exec("CREATE TABLE blocker(x); CREATE INDEX blocker_index ON blocker(\(Self.functionName)(x))")
+    }
+
+    func letVacuumSucceed() throws {
+        try exec("DROP TABLE blocker")
     }
 
     func count(_ sql: String) throws -> Int {

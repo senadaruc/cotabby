@@ -149,6 +149,18 @@ nonisolated final class MemoryDatabase {
         }
     }
 
+    /// Runs `body` with secure deletion off: freed pages are only marked free, not overwritten with
+    /// zeros (documented for `PRAGMA secure_delete`; without it SQLite does not even write a freed
+    /// page back). Only for work whose freed pages a VACUUM then discards. Secure deletion is on
+    /// again however `body` ends; if it cannot be, this throws, because a connection without it
+    /// would leave the bytes of later deletions on disk.
+    func withoutSecureDelete<T>(_ body: () throws -> T) throws -> T {
+        try execute("PRAGMA secure_delete = OFF")
+        let result = Result { try body() }
+        try execute("PRAGMA secure_delete = ON")
+        return try result.get()
+    }
+
     // MARK: - Statements
 
     private func withStatement<T>(_ sql: String, _ parameters: [Value], _ body: (OpaquePointer?) throws -> T) throws -> T {

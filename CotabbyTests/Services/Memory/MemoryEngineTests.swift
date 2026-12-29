@@ -9,7 +9,8 @@ import XCTest
 /// meaning end to end.
 ///
 /// Without a model the engine searches by keywords only (the index is empty), which pins every
-/// scope rule exactly and runs in milliseconds.
+/// scope rule exactly and runs in milliseconds. `buildKeywords` does what `start` does in the
+/// background; without it, scoped searches use the store's decrypt-and-rank fallback.
 final class MemoryEngineTests: XCTestCase {
     private var directory: URL!
 
@@ -41,6 +42,18 @@ final class MemoryEngineTests: XCTestCase {
             configuration.index.vectorWeight = modelURL == nil ? 0 : 0.7
         }
         return engine
+    }
+
+    /// Runs the keyword index's build to its end, `pageSize` messages at a time.
+    private func buildKeywords(_ engine: MemoryEngine, pageSize: Int = MemoryEngine.messagesPerKeywordPage) throws {
+        var next: Int64? = 0
+        while let rowID = next { next = try engine.addKeywordPage(after: rowID, limit: pageSize) }
+    }
+
+    private var everything: MemoryEngine.Scope {
+        var scope = MemoryEngine.Scope()
+        scope.global = true
+        return scope
     }
 
     private func record(
@@ -303,8 +316,6 @@ final class MemoryEngineTests: XCTestCase {
         try engine.start()
         defer { engine.stop() }
         try await waitUntil("indexed") { engine.status.passages == 3 && !engine.status.isIndexing }
-        var everything = MemoryEngine.Scope()
-        everything.global = true
         XCTAssertEqual(engine.search(query: "invoice", scope: everything).hits.count, 3)
 
         let generation = engine.dataGeneration
@@ -347,8 +358,6 @@ final class MemoryEngineTests: XCTestCase {
         try engine.forget(source: "whatsapp")
         XCTAssertEqual(engine.status.passages, 1)
         XCTAssertEqual(engine.status.vectorBytes, 4 * 2)
-        var everything = MemoryEngine.Scope()
-        everything.global = true
         let hits = engine.search(query: "unrelated words", scope: everything).hits
         XCTAssertEqual(hits.map(\.text), ["the quarterly budget"])
         XCTAssertEqual(hits.map(\.via), ["vector"])
@@ -387,11 +396,15 @@ final class MemoryEngineTests: XCTestCase {
         try await waitUntilIndexed(engine, passages: 2)
         try engine.updateConfiguration { $0.sources["documents"]?.options["folder"] = "/notes/b" }
         XCTAssertEqual(engine.status.passages, 1)
+        try await waitUntil("words read") { engine.status.keywordIndexReady }
+        XCTAssertEqual(engine.keywords.documentCount, 1, "the old folder's words went with it")
         try engine.rebuildIndex()
+        XCTAssertEqual(engine.keywords.documentCount, 1, "words do not depend on the vectors")
         try await waitUntilIndexed(engine, passages: 1)
         try engine.deleteEverything()
         XCTAssertEqual(engine.status.passages, 0)
         XCTAssertEqual(engine.status.vectorBytes, 0)
+        XCTAssertEqual(engine.keywords.documentCount, 0)
     }
 
     /// The next launch loads what the last one indexed, without embedding anything again.
@@ -418,10 +431,147 @@ final class MemoryEngineTests: XCTestCase {
         engine.stop()
     }
 
+    // MARK: - The keyword index
+
+    /// A message is found by its words as soon as it is stored (nothing is embedded here), and no
+    /// longer once it is forgotten, edited, excluded or gone from its document.
+    func test_theKeywordIndexFollowsEveryWrite() throws {
+        let engine = try makeEngine(sources: ["whatsapp", "icloud_drive"])
+        try buildKeywords(engine)
+        func found(_ query: String) -> [String] { engine.search(query: query, scope: everything, topK: 20).hits.map(\.text).sorted() }
+        func message(_ text: String, in chat: String = "c1", id: String) -> MemoryIngestRecord {
+            MemoryIngestRecord(sourceMessageID: id, conversationID: chat, conversationTitle: chat, sender: "Ayşe", isFromMe: false,
+                               timestamp: Date(), text: text, participants: [], subject: nil)
+        }
+        try engine.ingest(source: "whatsapp", records: [message("the invoice is paid", id: "1"), message("the invoice is late", in: "c2", id: "2")],
+                          cursor: nil)
+        XCTAssertEqual(found("invoice"), ["the invoice is late", "the invoice is paid"])
+        XCTAssertGreaterThan(engine.status.keywordBytes, 0)
+
+        try engine.ingest(source: "whatsapp", records: [message("the parcel is here", id: "1"), message("the parcel is here now", id: "1")], cursor: nil)
+        XCTAssertEqual(found("invoice"), ["the invoice is late"])
+        XCTAssertEqual(found("now"), ["the parcel is here now"], "the later of two versions in one batch")
+
+        try engine.updateConfiguration { $0.privacy.excludedConversations = ["c2"] }
+        XCTAssertEqual(found("invoice"), [])
+
+        try engine.ingest(source: "icloud_drive", records: [message("invoice handbook", in: "doc", id: "d1"), message("invoice appendix", in: "doc", id: "d2")],
+                          cursor: nil)
+        try engine.ingest(source: "icloud_drive", records: [message("invoice handbook", in: "doc", id: "d1")], cursor: nil, completeConversations: ["doc"])
+        XCTAssertEqual(found("invoice"), ["invoice handbook"])
+        XCTAssertEqual(engine.keywords.documentCount, 2)
+        try engine.forget(source: "icloud_drive", conversationsNotIn: [])
+        XCTAssertEqual(engine.keywords.documentCount, 1)
+        try engine.forget(source: "whatsapp")
+        XCTAssertEqual(found("parcel"), [])
+        XCTAssertEqual(engine.keywords.documentCount, 0)
+    }
+
+    /// Before the index is built a conversation is still searched by words, whole sources are not;
+    /// starting builds it from what is stored.
+    func test_searchBeforeTheKeywordIndexIsBuilt() async throws {
+        let first = try makeEngine(sources: ["whatsapp"])
+        try first.ingest(source: "whatsapp", records: [
+            record("c1", "the invoice is paid", title: "Ayşe"), record("c2", "the invoice is late", sender: "Can", title: "Can")
+        ], cursor: nil)
+
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        XCTAssertFalse(engine.keywords.isReady)
+        XCTAssertEqual(engine.search(query: "invoice", scope: scope("Ayşe", ["whatsapp"])).hits.map(\.text), ["the invoice is paid"])
+        XCTAssertEqual(engine.search(query: "invoice", scope: everything).hits, [])
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("built") { engine.status.keywordIndexReady && engine.status.activity == "Up to date" }
+        XCTAssertEqual(engine.search(query: "invoice", scope: scope("Ayşe", ["whatsapp"])).hits.map(\.text), ["the invoice is paid"])
+        XCTAssertEqual(engine.search(query: "invoice", scope: everything).hits.count, 2)
+    }
+
+    /// Writes between two pages of the build: what is removed does not come back, what is edited or
+    /// added is there once, whether the build has passed its row or not.
+    func test_writesBetweenPagesOfTheKeywordBuildAreKept() throws {
+        try makeEngine(sources: ["whatsapp", "outlook"]).ingest(
+            source: "whatsapp", records: (0..<6).map { record("c\($0)", "message number \($0)") }, cursor: nil)
+        let engine = try makeEngine(sources: ["whatsapp", "outlook"])
+        try engine.ingest(source: "outlook", records: [record("t", "message by mail")], cursor: nil)
+        let next = try XCTUnwrap(try engine.addKeywordPage(after: 0, limit: 3))
+        // Rows 0 to 2 are in the index, 3 to 5 are not yet.
+        try engine.updateConfiguration { $0.privacy.excludedConversations = ["c1", "c4"] }
+        try engine.ingest(source: "whatsapp", records: [0, 5].map {
+            MemoryIngestRecord(sourceMessageID: "c\($0):message number \($0)", conversationID: "c\($0)", conversationTitle: "", sender: "Ayşe",
+                               isFromMe: false, timestamp: Date(), text: "message edited \($0)", participants: [], subject: nil)
+        } + [record("c9", "message added")], cursor: nil)
+        try engine.forget(source: "outlook")
+        XCTAssertFalse(engine.keywords.isReady)
+        var after: Int64? = next
+        while let rowID = after { after = try engine.addKeywordPage(after: rowID, limit: 3) }
+        XCTAssertTrue(engine.keywords.isReady)
+        XCTAssertEqual(engine.search(query: "message", scope: everything, topK: 20).hits.map(\.text).sorted(),
+                       ["message added", "message edited 0", "message edited 5", "message number 2", "message number 3"])
+        XCTAssertEqual(engine.keywords.documentCount, 5, "no message twice, none left over")
+    }
+
+    /// The same with the build running on its own thread: afterwards the index holds exactly what
+    /// the store does.
+    func test_writesDuringTheKeywordBuildAreNeitherLostNorResurrected() throws {
+        let count = 300
+        func message(_ number: Int, _ text: String) -> MemoryIngestRecord {
+            MemoryIngestRecord(sourceMessageID: "m\(number)", conversationID: "doc\(number)", conversationTitle: "", sender: "", isFromMe: false,
+                               timestamp: Date(), text: "\(text) \(number)", participants: [], subject: nil)
+        }
+        try makeEngine(sources: ["icloud_drive"]).ingest(source: "icloud_drive", records: (0..<count).map { message($0, "original") }, cursor: nil)
+        let engine = try makeEngine(sources: ["icloud_drive"])
+        let built = expectation(description: "built")
+        DispatchQueue.global().async {
+            var next: Int64? = 0
+            while let rowID = next { next = (try? engine.addKeywordPage(after: rowID, limit: 20)) ?? nil }
+            built.fulfill()
+        }
+        // From the end, towards the build: every fourth goes, every fourth is edited, some are new.
+        for number in stride(from: count - 1, through: 0, by: -1) {
+            if number % 4 == 0 {
+                try engine.ingest(source: "icloud_drive", records: [], cursor: nil, completeConversations: ["doc\(number)"])
+            } else if number % 4 == 1 {
+                try engine.ingest(source: "icloud_drive", records: [message(number, "edited")], cursor: nil)
+            } else if number % 20 == 2 {
+                try engine.ingest(source: "icloud_drive", records: [message(count + number, "added")], cursor: nil)
+            }
+        }
+        wait(for: [built], timeout: 30)
+        XCTAssertTrue(engine.keywords.isReady)
+        XCTAssertEqual(engine.keywords.documentCount, engine.sources().first { $0.id == "icloud_drive" }?.stats.messages)
+        func found(_ word: String) -> Int { engine.keywords.search(query: word, sources: ["icloud_drive"], limit: 1000).count }
+        XCTAssertEqual(found("original"), count / 2)
+        XCTAssertEqual(found("edited"), count / 4)
+        XCTAssertEqual(found("added"), count / 20)
+    }
+
+    /// A message removed while the page it is on is going into the index: read before the removal,
+    /// it must not be added after it. The messages are long, so the page takes a while, and the
+    /// removal starts once the first of them is in.
+    func test_aMessageRemovedWhileItsPageIsAddedStaysRemoved() throws {
+        let count = 60
+        let words = (0..<800).map { "word\($0)" }.joined(separator: " ")
+        try makeEngine(sources: ["icloud_drive"]).ingest(
+            source: "icloud_drive", records: (0..<count).map { record("doc\($0)", "\(words) \($0)") }, cursor: nil)
+        let engine = try makeEngine(sources: ["icloud_drive"])
+        let built = expectation(description: "built")
+        DispatchQueue.global().async {
+            XCTAssertNil(try? engine.addKeywordPage(after: 0))
+            built.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while engine.keywords.documentCount == 0, Date() < deadline { usleep(200) }
+        try engine.forget(source: "icloud_drive")
+        wait(for: [built], timeout: 30)
+        XCTAssertTrue(engine.keywords.isReady)
+        XCTAssertEqual(engine.keywords.documentCount, 0)
+    }
+
     // MARK: - Scope rule
 
     func test_searchStaysInTheConversationThenTheSamePeople() throws {
         let engine = try makeEngine(sources: ["whatsapp", "apple_mail"])
+        try buildKeywords(engine)
         try engine.ingest(source: "whatsapp", records: [
             record("ayse-dm", "the invoice is paid", title: "Ayşe", participants: ["Ayşe"]),
             record("can-dm", "the invoice is late", sender: "Can", title: "Can", participants: ["Can"]),
@@ -464,6 +614,7 @@ final class MemoryEngineTests: XCTestCase {
     /// with her (the group marker the reader adds), in either direction.
     func test_aWhatsAppGroupNeverWidensIntoAOneToOneChat() throws {
         let engine = try makeEngine(sources: ["whatsapp"])
+        try buildKeywords(engine)
         let ayse = "15550100001@s.whatsapp.net"
         try engine.ingest(source: "whatsapp", records: [
             record(ayse, "my invoice question is private", title: "Ayşe", participants: [ayse]),
@@ -486,6 +637,7 @@ final class MemoryEngineTests: XCTestCase {
 
     func test_teamsGroupsNeverShareMemoryWithOneToOneChats() throws {
         let engine = try makeEngine(sources: ["teams"])
+        try buildKeywords(engine)
         try engine.ingest(source: "teams", records: [
             record("dm", "my salary negotiation is private", sender: "Avery Stone", title: "Avery Stone", participants: ["8:orgid:avery"]),
             record("group", "the release is on Friday", sender: "Avery Stone", title: "Ops",
@@ -499,6 +651,7 @@ final class MemoryEngineTests: XCTestCase {
 
     func test_exploringSearchCoversOnlyTheRequestedEnabledSources() throws {
         let engine = try makeEngine(sources: ["outlook", "whatsapp"])
+        try buildKeywords(engine)
         try engine.ingest(source: "outlook", records: [
             record("pilot", "The pilot passed all acceptance tests", sender: "Sam", title: "Pilot - Acme"),
         ], cursor: nil)
@@ -513,8 +666,6 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertEqual(result.scope, "global")
         XCTAssertEqual(result.hits.map(\.text), ["The pilot passed all acceptance tests"])
 
-        var everything = MemoryEngine.Scope()
-        everything.global = true
         XCTAssertEqual(engine.search(query: "pilot", scope: everything).hits.count, 2, "no sources means every enabled one")
         var disabled = MemoryEngine.Scope()
         disabled.global = true
@@ -526,6 +677,7 @@ final class MemoryEngineTests: XCTestCase {
 
     func test_answerSearchUsesOnlyAnswerSourcesAndTheCurrentConversationAndNeverTheQuestion() throws {
         let engine = try makeEngine(sources: ["outlook", "whatsapp", "teams"])
+        try buildKeywords(engine)
         try engine.ingest(source: "outlook", records: [
             record("pilot", "The Acme pilot passed all acceptance tests", sender: "Sam", title: "Pilot - Acme"),
         ], cursor: nil)
@@ -551,6 +703,7 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertTrue(MemorySourceCatalog.isAnswerSource("outlook", settings: MemorySourceSettings(enabled: true, answerSource: true)))
 
         let engine = try makeEngine(sources: ["outlook"])
+        try buildKeywords(engine)
         try engine.ingest(source: "outlook", records: [
             record("pilot", "The Acme pilot passed all acceptance tests", sender: "Sam", title: "Pilot - Acme"),
             record("board", "The Acme pilot budget is confidential", sender: "Priya", title: "Board"),
@@ -588,6 +741,7 @@ final class MemoryEngineTests: XCTestCase {
     func test_calendarEventsAreNeverAnswerFacts() throws {
         XCTAssertFalse(MemorySourceCatalog.isAnswerSource("calendar", settings: MemorySourceSettings(enabled: true, answerSource: true)))
         let engine = try makeEngine(sources: ["calendar"])
+        try buildKeywords(engine)
         try engine.ingest(source: "calendar", records: [
             record("event:1", "Meeting: Northwind restructuring review\nWhen: Thu 8 Oct 2026, 10:00–11:00", sender: "Priya",
                    title: "Northwind restructuring review"),

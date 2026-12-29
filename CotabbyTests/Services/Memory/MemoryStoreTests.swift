@@ -83,6 +83,7 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertNil(try reopened.sourceStats("chat").lastChecked)
         XCTAssertEqual(try reopened.sourceStats("mail").lastChecked, 300)
         try reopened.deleteEverything()
+        try reopened.reclaimSpace()
         XCTAssertNil(try reopened.sourceStats("mail").lastChecked)
     }
 
@@ -136,7 +137,7 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertEqual(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.text), ["edited text here"])
         XCTAssertEqual(try store.keywordSearch(query: "edited", conversations: [
             (source: "chat", conversationKey: store.conversationKey(source: "chat", conversationID: "c1"))
-        ], limit: 5).map(\.recordID), [edited], "the edit's terms survive")
+        ], limit: 5).map(\.recordID), [edited], "the edit survives")
         try store.deleteSource("chat")
         XCTAssertTrue(try store.saveIndexEntries(snapshot.map { ($0, [("p-" + $0.recordID, vector)]) }, model: "m").isEmpty,
                       "a deleted message gets no vectors back")
@@ -313,6 +314,60 @@ final class MemoryStoreTests: XCTestCase {
         ])
         let scope = [(source: "chat", conversationKey: store.conversationKey(source: "chat", conversationID: "c1"))]
         XCTAssertEqual(try store.keywordSearch(query: "invo", conversations: scope, limit: 5).map(\.text), ["the invoice is paid"])
+        XCTAssertEqual(try store.keywordSearch(query: "late", conversations: scope, limit: 5).map(\.text), [])
+        XCTAssertEqual(try store.keywordSearch(query: "invoice", conversations: [], limit: 5).map(\.text), [])
+    }
+
+    /// Pages give every message's words once, subjects included, whatever the page size and past a
+    /// row that does not decrypt.
+    func test_keywordPagesReturnEveryMessageOnce() throws {
+        let store = try makeStore()
+        try store.upsert(source: "chat", records: (0..<6).map { record("c\($0 % 2)", "message \($0)", id: "m\($0)") })
+        try store.upsert(source: "apple_mail", records: [
+            MemoryIngestRecord(sourceMessageID: "a", conversationID: "t", conversationTitle: "Budget", sender: "Ayşe", isFromMe: false,
+                               timestamp: Date(), text: "numbers", participants: [], subject: "Budget")
+        ])
+        let other = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
+        try other.run("UPDATE messages SET text = ? WHERE record_id = ?",
+                      [.blob(Data("garbage".utf8)), .text(store.recordID(source: "chat", sourceMessageID: "m3"))])
+        for pageSize in [1, 3, 7, 100] {
+            var found: [MemoryStore.KeywordMessage] = []
+            var next: Int64? = 0
+            while let rowID = next {
+                let page = try store.keywordPage(after: rowID, limit: pageSize)
+                found += page.messages
+                next = page.nextRowID
+            }
+            XCTAssertEqual(found.map { $0.text.trimmingCharacters(in: .whitespaces) },
+                           ["message 0", "message 1", "message 2", "message 4", "message 5", "numbers Budget"], "page size \(pageSize)")
+            XCTAssertEqual(found.first?.recordID, store.recordID(source: "chat", sourceMessageID: "m0"))
+            XCTAssertEqual(found.last?.source, "apple_mail")
+            XCTAssertEqual(found.last?.conversationKey, store.conversationKey(source: "apple_mail", conversationID: "t"))
+        }
+    }
+
+    /// What an upsert says changed is what the keyword index is fed: new and edited, not unchanged.
+    func test_upsertReportsInsertedAndChangedMessages() throws {
+        let store = try makeStore()
+        func id(_ message: String) -> String { store.recordID(source: "chat", sourceMessageID: message) }
+        let first = try store.upsert(source: "chat", records: [record("c1", "one", id: "m1"), record("c1", "two", id: "m2")])
+        XCTAssertEqual(first.changedRecordIDs, [id("m1"), id("m2")])
+        let second = try store.upsert(source: "chat", records: [
+            record("c1", "one", id: "m1"), record("c1", "two, edited", id: "m2"), record("c1", "three", id: "m3")
+        ])
+        XCTAssertEqual(second.changedRecordIDs, [id("m2"), id("m3")])
+        XCTAssertEqual(second.replacedRecordIDs, [id("m2")])
+    }
+
+    /// Secure deletion comes back on whether the work in between succeeds or throws.
+    func test_secureDeletionIsOnlyOffForTheWorkGiven() throws {
+        let database = try MemoryDatabase(path: directory.appendingPathComponent("other.sqlite").path)
+        func isOn() throws -> Bool { try database.rows("PRAGMA secure_delete").first?["secure_delete"]?.int == 1 }
+        XCTAssertTrue(try isOn())
+        XCTAssertFalse(try database.withoutSecureDelete(isOn))
+        XCTAssertTrue(try isOn())
+        XCTAssertThrowsError(try database.withoutSecureDelete { try database.execute("not SQL") })
+        XCTAssertTrue(try isOn())
     }
 
     func test_titlesFindConversationsOnlyInTheGivenSources() throws {
@@ -332,16 +387,21 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertFalse(seen.contains { $0.conversationKey == store.conversationKey(source: "chat", conversationID: "group") })
     }
 
-    func test_taggedKeywordSearchFindsWholeWordsAcrossConversations() throws {
+    /// Whole words across the conversations of a source, over what the store hands the index
+    /// (before the index was in memory, this was a query over tagged terms).
+    func test_keywordIndexOverTheStoreFindsWholeWordsAcrossConversations() throws {
         let store = try makeStore()
         try store.upsert(source: "outlook", records: [
             record("t1", "Acme POC passed all acceptance tests"), record("t2", "lunch on friday"),
         ])
-        let messages = try store.unindexedMessages(sources: ["outlook"], limit: 10)
-        try store.saveIndexEntries(messages.map { ($0, []) }, model: "m")
-        let hits = try store.taggedKeywordSearch(query: "how did the Acme POC go?", sources: ["outlook"], limit: 5)
+        let index = KeywordIndex()
+        for message in try store.keywordPage(after: 0, limit: 10).messages {
+            index.upsert(recordID: message.recordID, source: message.source, conversationKey: message.conversationKey, text: message.text)
+        }
+        let hits = index.search(query: "how did the Acme POC go?", sources: ["outlook"], limit: 5)
         XCTAssertEqual(try hits.compactMap { try store.message(recordID: $0)?.text }, ["Acme POC passed all acceptance tests"])
-        XCTAssertTrue(try store.taggedKeywordSearch(query: "Acme", sources: ["whatsapp"], limit: 5).isEmpty)
+        XCTAssertTrue(index.search(query: "Acm", sources: ["outlook"], limit: 5).isEmpty)
+        XCTAssertTrue(index.search(query: "Acme", sources: ["whatsapp"], limit: 5).isEmpty)
     }
 
     func test_nothingPersonalIsReadableOnDisk() throws {
@@ -359,6 +419,11 @@ final class MemoryStoreTests: XCTestCase {
                 XCTAssertNil(data.range(of: Data(secret.utf8)), "\(secret) readable in \(file.lastPathComponent)")
             }
         }
+        // Not even tagged words: tags repeat with the words, so they show how often each occurs.
+        let database = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
+        let names = try database.rows("SELECT name FROM sqlite_master").compactMap { $0["name"]?.string }
+        XCTAssertTrue(names.contains("messages"))
+        XCTAssertEqual(names.filter { $0.contains("term") || $0.contains("fts") }, [])
     }
 }
 

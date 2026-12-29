@@ -206,9 +206,9 @@ nonisolated struct MemorySearchResult: Equatable, Sendable {
     static let empty = MemorySearchResult(scope: "none", conversation: nil, elapsedMs: 0, hits: [])
 }
 
-/// What the engine reports about its index and background work, for the pane.
+/// What the engine reports about its indexes and background work, for the pane.
 nonisolated struct MemoryEngineStatus: Equatable, Sendable {
-    /// Passages in the in-memory index.
+    /// Passages in the in-memory vector index.
     var passages = 0
     /// Messages stored but not yet searchable by meaning.
     var pendingMessages = 0
@@ -217,6 +217,11 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     var setAsideMessages = 0
     /// Resident size of the vectors.
     var vectorBytes = 0
+    /// Whether keyword search covers every stored message yet. It is rebuilt from the messages at
+    /// each launch, since nothing about their words is kept on disk.
+    var keywordIndexReady = false
+    /// Resident size of the keyword index.
+    var keywordBytes = 0
     /// What background indexing is doing or waiting for ("Indexing 1,200 of 31,000", "Waiting for power").
     var activity = ""
     var isIndexing = false

@@ -8,14 +8,16 @@ import Foundation
 /// Why one SQLite file: messages, scope keys and vectors change together (an edited message must
 /// lose its old vector, a forgotten source its conversations), and transactions keep them consistent.
 /// Tables: `messages`, `conversations` and `participants` (the scope keys), `cursors`, `vectors`
-/// (one per passage), the keyword `terms` and `sync_checks` (when each source was last read through
-/// without error, which a cursor cannot say: it only moves when there was something new).
+/// (one per passage) and `sync_checks` (when each source was last read through without error, which
+/// a cursor cannot say: it only moves when there was something new).
 ///
 /// What is on disk: text, senders, subjects, titles, conversation ids, participants, cursors and
 /// vectors are sealed with `MemoryVault` (AES-GCM); lookups use HMAC tags (`conv_key`, `title_tag`,
-/// `participant_tag`, keyword `tag`, record ids). Sources, timestamps and per-message term counts
-/// stay plain, so ordering and per-source counts need no decryption. (The settings file next to
-/// the store, `config.json`, is plain JSON, never-remember lists included.)
+/// `participant_tag`, record ids). Sources and timestamps stay plain, so ordering and per-source
+/// counts need no decryption. Nothing about the words of a message is stored, tagged or not: tags
+/// repeat with the words, so they would show word frequencies and which messages share a word.
+/// Keyword search runs on `KeywordIndex`, in memory only. (The settings file next to the store,
+/// `config.json`, is plain JSON, never-remember lists included.)
 ///
 /// `messages.indexed` is where a message stands with background indexing: 0 pending, 1 indexed,
 /// 2 set aside (it could not be indexed: `setAside`). "Pending" always means exactly 0.
@@ -36,6 +38,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         /// The content tag the message had when read: indexing saves its vectors only if the stored
         /// message still has it (`saveIndexEntries`).
         var textTag: String = ""
+
+        var searchableText: String { MemoryStore.searchableText(text, subject: subject) }
     }
 
     /// One passage's vector as stored: decrypted, with the keys a search filters on.
@@ -48,7 +52,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         let vector: [UInt16]
     }
 
-    /// Keyword search decrypts at most this many of a scope's most recent messages per query.
+    /// `keywordSearch` decrypts at most this many of a scope's most recent messages per query.
     static let keywordCandidates = 5000
 
     let vault: MemoryVault
@@ -69,6 +73,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// What opening this store migrated, for the engine's log: the sources whose cursors were reset
     /// for a one-time re-read, and how many rows had legacy record ids then.
     private(set) var openingMigration = LegacyMigration(rereadSources: [], legacyRecords: 0)
+    /// What opening this store did about the keyword tables of earlier builds, for the engine's log.
+    private(set) var keywordTableRemoval = KeywordTableRemoval.nothingToDo
 
     init(path: URL, vault: MemoryVault) throws {
         self.vault = vault
@@ -80,6 +86,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         try migratePlaintextSchema()
         try database.execute(Self.schema)
         try checkKey()
+        try removeKeywordTablesOnce()
         try switchToNativeEngineOnce()
         try migrateLegacyRecordsOnce()
     }
@@ -139,20 +146,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         vector BLOB NOT NULL
     );
     CREATE INDEX IF NOT EXISTS vectors_record ON vectors(record_id);
-    CREATE TABLE IF NOT EXISTS terms (
-        tag TEXT NOT NULL,
-        record_id TEXT NOT NULL,
-        tf INTEGER NOT NULL,
-        PRIMARY KEY (tag, record_id)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS terms_record ON terms(record_id);
     -- Earlier builds kept own-address tags here for mail scope; nothing uses them now.
     DROP TABLE IF EXISTS own_addresses;
-    CREATE TABLE IF NOT EXISTS term_documents (
-        record_id TEXT PRIMARY KEY,
-        source TEXT NOT NULL,
-        length INTEGER NOT NULL
-    );
     """
 
     /// A store written before encryption (plaintext columns, no `conv_key`) cannot be upgraded in
@@ -172,13 +167,84 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     }
 
     /// The Python service marked messages `indexed` when LEANN had them; the native engine indexes
-    /// into `vectors` and `terms`, so the first open by it resets the marks once.
+    /// into `vectors`, so the first open by it resets the marks once.
     private func switchToNativeEngineOnce() throws {
         guard try database.rows("SELECT value FROM meta WHERE key = 'engine'").isEmpty else { return }
         try database.transaction {
             try database.run("UPDATE messages SET indexed = 0")
             try database.run("INSERT INTO meta(key, value) VALUES ('engine', ?)", [.blob(Data("native-1".utf8))])
         }
+    }
+
+    /// What opening found of the keyword tables earlier builds kept.
+    enum KeywordTableRemoval: Equatable, Sendable {
+        case nothingToDo
+        /// They are gone and their space was given back to the disk.
+        case reclaimedSpace
+        /// They are gone, but the file is still as large as before; the next open tries again.
+        case spaceNotReclaimed(reason: String)
+    }
+
+    /// Drops the keyword tables of earlier builds (`terms`: an HMAC tag per word per message;
+    /// `term_documents`) and gives their space back, which was most of the file. Keywords live in
+    /// memory now (`KeywordIndex`); nothing else in the store is touched.
+    ///
+    /// In two steps, each safe to be interrupted. The drop, its mark (`keyword_index`) and the note
+    /// that space is still to be reclaimed (`vacuum_pending`) are one transaction, so either all of
+    /// it happened or none. The VACUUM cannot be part of a transaction and may fail, most likely for
+    /// want of free disk; the note stays until one succeeds, and the store works meanwhile.
+    ///
+    /// The tables are looked for even when the mark is there: an earlier build that opened this
+    /// store since (the user went back to it) has created and filled them again.
+    private func removeKeywordTablesOnce() throws {
+        let tables = try database.rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('terms', 'term_documents')")
+        let isMarked = !(try database.rows("SELECT 1 FROM meta WHERE key = 'keyword_index'")).isEmpty
+        if !tables.isEmpty || !isMarked {
+            // Secure deletion would write zeros over every page the tables leave, gigabytes of
+            // them, just before the VACUUM below throws those pages away.
+            try database.withoutSecureDelete {
+                try database.transaction {
+                    try database.run("DROP TABLE IF EXISTS terms")  // Its index goes with it.
+                    try database.run("DROP TABLE IF EXISTS term_documents")
+                    try database.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('keyword_index', ?)", [.blob(Data("memory-1".utf8))])
+                    if !tables.isEmpty {
+                        try database.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', ?)", [.blob(Data("1".utf8))])
+                    }
+                }
+            }
+        }
+        guard !(try database.rows("SELECT 1 FROM meta WHERE key = 'vacuum_pending'")).isEmpty else { return }
+        // Only the VACUUM's own failure is tolerated; secure deletion not coming back on is not.
+        let vacuum = try database.withoutSecureDelete {
+            Result {
+                try requireSpaceForVacuum()
+                try database.execute("VACUUM")
+            }
+        }
+        // The rewritten pages are in the write-ahead log until this folds them into the database
+        // file and cuts both to size. After a failure too: one that ran out of disk may have left a
+        // log as large as what it had written.
+        try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        switch vacuum {
+        case .success:
+            try database.run("DELETE FROM meta WHERE key = 'vacuum_pending'")
+            keywordTableRemoval = .reclaimedSpace
+        case .failure(let error):
+            keywordTableRemoval = .spaceNotReclaimed(reason: error.localizedDescription)
+        }
+    }
+
+    /// Throws when the disk lacks room for a VACUUM, rather than let it fill the disk to find out,
+    /// at every launch. It writes the kept pages twice before the file shrinks: to a temporary
+    /// database, then to the write-ahead log.
+    private func requireSpaceForVacuum() throws {
+        func pragma(_ name: String) throws -> Int64 { try database.rows("PRAGMA \(name)").first?[name]?.int ?? 0 }
+        let needed = try (pragma("page_count") - pragma("freelist_count")) * pragma("page_size") * 2
+        let folder = URL(fileURLWithPath: database.path).deletingLastPathComponent()
+        guard let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage, available > 0, available < needed else { return }
+        throw MemoryDatabase.DatabaseError(message: "it needs \(needed / 1_000_000) MB of free disk space and "
+            + "\(available / 1_000_000) MB are available")
     }
 
     private func checkKey() throws {
@@ -202,10 +268,6 @@ nonisolated final class MemoryStore: @unchecked Sendable {
 
     func participantTag(_ participant: String) -> String {
         vault.tag("person\u{1f}\(ParticipantNormalizer.normalize(participant))")
-    }
-
-    func termTag(_ term: String) -> String {
-        vault.tag("term\u{1f}\(term)")
     }
 
     /// A record's stable id across syncs, derived from the source's own message id, so re-reading a
@@ -241,7 +303,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// Once per store: when rows still carry legacy record ids, resets the cursors of
     /// `legacyRereadSources` that have any, so their next sync reads them from the start. Nothing is
     /// deleted: each re-read message is matched to its old row by `legacyRecordID` and renamed in
-    /// place (vectors and terms kept unless the message moved or changed), so no duplicate is made
+    /// place (its vectors kept unless the message moved or changed), so no duplicate is made
     /// and what a source no longer has (Teams' older months) stays.
     private func migrateLegacyRecordsOnce() throws {
         let legacy = try legacyRecordCounts()
@@ -272,8 +334,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     }
 
     /// Before `recordID` is looked up: when the message is stored under its legacy id, renames that
-    /// row (and its vectors, passages and terms) to `recordID`. When both exist, the legacy row is
-    /// a duplicate and goes. Returns what changed, for the in-memory index.
+    /// row (and its vectors) to `recordID`. When both exist, the legacy row is a duplicate and
+    /// goes. Returns what changed, for the in-memory indexes.
     private func adoptLegacyRow(
         source: String, sourceMessageID: String, as recordID: String
     ) throws -> (adopted: Bool, legacyID: String?) {
@@ -285,7 +347,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         willRemove?()
         if !(try database.rows("SELECT 1 FROM messages WHERE record_id = ?", [.text(recordID)])).isEmpty {
             try database.run("DELETE FROM messages WHERE record_id = ?", [.text(legacyID)])
-            try removeIndexEntries(recordIDs: [legacyID])
+            try removeVectors(recordIDs: [legacyID])
             return (false, legacyID)
         }
         try database.run("UPDATE messages SET record_id = ? WHERE record_id = ?", [.text(recordID), .text(legacyID)])
@@ -294,32 +356,33 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             "UPDATE vectors SET record_id = ?1, passage_id = ?1 || substr(passage_id, length(?2) + 1) WHERE record_id = ?2",
             [.text(recordID), .text(legacyID)]
         )
-        try database.run("UPDATE terms SET record_id = ? WHERE record_id = ?", [.text(recordID), .text(legacyID)])
-        try database.run("UPDATE term_documents SET record_id = ? WHERE record_id = ?", [.text(recordID), .text(legacyID)])
         return (true, legacyID)
     }
 
     // MARK: - Writing
 
     struct UpsertResult: Equatable, Sendable {
-        /// Messages inserted or changed.
-        let changed: Int
-        /// Messages that existed and changed: their vectors are gone and must leave the index too.
+        /// Messages inserted or changed: their words go into the keyword index.
+        let changedRecordIDs: [String]
+        /// Those of them that existed before: their vectors are gone and must leave the index too.
         let replacedRecordIDs: [String]
-        /// Legacy record ids renamed or dropped in this upsert: their passages leave the index.
+        /// Legacy record ids renamed or dropped in this upsert: they leave both indexes.
         var legacyRecordIDs: [String] = []
         /// The ids those rows now have, whose stored vectors (if still current) join the index.
         var adoptedRecordIDs: [String] = []
+
+        /// How many messages were inserted or changed.
+        var changed: Int { changedRecordIDs.count }
     }
 
     /// Inserts or replaces records (already scrubbed) and their conversations. A changed message
-    /// loses its vectors and terms until it is indexed again.
+    /// loses its vectors until it is indexed again.
     @discardableResult
     func upsert(source: String, records: [MemoryIngestRecord]) throws -> UpsertResult {
         lock.lock()
         defer { lock.unlock() }
         return try database.transaction {
-            var changed = 0
+            var changed: [String] = []
             var replaced: [String] = []
             var legacyIDs: [String] = []
             var adopted: [String] = []
@@ -362,13 +425,10 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                         ]
                     )
                     if existing != nil {
-                        try removeIndexEntries(recordIDs: [recordID])
+                        try removeVectors(recordIDs: [recordID])
                         replaced.append(recordID)
                     }
-                    // Keyword terms need no model, so a message is findable by its words as soon
-                    // as it is stored; vectors follow when indexing reaches it.
-                    try writeTerms(recordID: recordID, source: source, text: record.text + " " + (record.subject ?? ""))
-                    changed += 1
+                    changed.append(recordID)
                 }
                 try upsertConversation(source: source, record: record, conversationKey: convKey)
             }
@@ -386,16 +446,17 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                 }
                 conversationNames[source + "\u{1f}" + key] = nil
             }
-            return UpsertResult(changed: changed, replacedRecordIDs: replaced, legacyRecordIDs: legacyIDs, adoptedRecordIDs: adopted)
+            return UpsertResult(changedRecordIDs: changed, replacedRecordIDs: replaced, legacyRecordIDs: legacyIDs,
+                                adoptedRecordIDs: adopted)
         }
     }
 
-    /// Every message must be indexed again (the passage settings changed): drops all vectors and terms.
+    /// Every message must be indexed again (the passage settings changed): drops all vectors.
     func resetIndex() throws {
         lock.lock()
         defer { lock.unlock() }
         try database.transaction {
-            for table in ["vectors", "terms", "term_documents"] { try database.run("DELETE FROM \(table)") }
+            try database.run("DELETE FROM vectors")
             try database.run("UPDATE messages SET indexed = 0")
         }
     }
@@ -443,18 +504,16 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         }
     }
 
-    private func removeIndexEntries(recordIDs: [String]) throws {
+    private func removeVectors(recordIDs: [String]) throws {
         for recordID in recordIDs {
             try database.run("DELETE FROM vectors WHERE record_id = ?", [.text(recordID)])
-            try database.run("DELETE FROM terms WHERE record_id = ?", [.text(recordID)])
-            try database.run("DELETE FROM term_documents WHERE record_id = ?", [.text(recordID)])
         }
     }
 
-    /// Stores one message's passage vectors and keyword terms and marks it indexed, in one
-    /// transaction: a message is either fully searchable or not at all. A message deleted, edited
-    /// or moved since it was read for embedding is skipped (its vectors would describe the old
-    /// text, and it stays pending). Returns the record ids saved.
+    /// Stores each message's passage vectors and marks it indexed, in one transaction: a message is
+    /// searchable by meaning with all its passages or not at all. A message deleted, edited or moved
+    /// since it was read for embedding is skipped (its vectors would describe the old text, and it
+    /// stays pending). Returns the record ids saved.
     @discardableResult
     func saveIndexEntries(
         _ entries: [(message: StoredMessage, passages: [(passageID: String, vector: [UInt16])])], model: String
@@ -469,7 +528,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                     "SELECT text_tag, conv_key FROM messages WHERE record_id = ?", [.text(message.recordID)]
                 ).first, current["text_tag"]?.string == message.textTag,
                     current["conv_key"]?.string == message.conversationKey else { continue }
-                try removeIndexEntries(recordIDs: [message.recordID])
+                try removeVectors(recordIDs: [message.recordID])
                 for passage in entry.passages {
                     let bytes = passage.vector.withUnsafeBufferPointer { Data(buffer: $0) }
                     try database.run(
@@ -479,30 +538,11 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                          .real(message.timestamp), .text(model), .blob(try vault.sealData(bytes))]
                     )
                 }
-                // Rewritten here too, for messages stored before terms existed.
-                try writeTerms(recordID: message.recordID, source: message.source, text: message.text + " " + (message.subject ?? ""))
                 try database.run("UPDATE messages SET indexed = 1 WHERE record_id = ?", [.text(message.recordID)])
                 saved.insert(message.recordID)
             }
             return saved
         }
-    }
-
-    private func writeTerms(recordID: String, source: String, text: String) throws {
-        try database.run("DELETE FROM terms WHERE record_id = ?", [.text(recordID)])
-        let terms = MemoryTerms.terms(text)
-        var frequency: [String: Int] = [:]
-        for term in terms { frequency[term, default: 0] += 1 }
-        for (term, count) in frequency {
-            try database.run(
-                "INSERT OR REPLACE INTO terms(tag, record_id, tf) VALUES (?, ?, ?)",
-                [.text(termTag(term)), .text(recordID), .integer(Int64(count))]
-            )
-        }
-        try database.run(
-            "INSERT OR REPLACE INTO term_documents(record_id, source, length) VALUES (?, ?, ?)",
-            [.text(recordID), .text(source), .integer(Int64(terms.count))]
-        )
     }
 
     /// Drops every vector not made by `model` (the embedding model changed) and marks their
@@ -561,16 +601,15 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         defer { lock.unlock() }
         willRemove?()
         try database.transaction {
-            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors", "term_documents"] {
+            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors"] {
                 try database.run("DELETE FROM \(table) WHERE source = ?", [.text(source)])
             }
-            try database.run("DELETE FROM terms WHERE record_id NOT IN (SELECT record_id FROM term_documents)")
         }
         conversationNames.removeAll()
     }
 
-    /// Deletes excluded and expired messages with their vectors and terms. Returns the deleted
-    /// record ids, for the in-memory index.
+    /// Deletes excluded and expired messages with their vectors. Returns the deleted record ids, for
+    /// the in-memory indexes.
     @discardableResult
     func purge(
         excludedConversations: [String], excludedParticipants: [String], olderThan: Double?, keepingAllOf retained: Set<String> = []
@@ -609,7 +648,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             for id in ids {
                 try database.run("DELETE FROM messages WHERE record_id = ?", [.text(id)])
             }
-            try removeIndexEntries(recordIDs: Array(ids))
+            try removeVectors(recordIDs: Array(ids))
             // An excluded conversation or person leaves nothing behind: no sealed title or name,
             // no title or participant tag that would still match.
             if !ids.isEmpty { try deleteEmptyConversations() }
@@ -630,7 +669,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
 
     /// For conversations read whole again (`MemoryReadPage.completeConversations`), deletes the
     /// records they no longer have: the sections past the end of a shortened document. Returns the
-    /// deleted record ids, for the in-memory index.
+    /// deleted record ids, for the in-memory indexes.
     func removeRecords(source: String, inConversations conversationIDs: Set<String>, notIn kept: Set<String>) throws -> [String] {
         guard !conversationIDs.isEmpty else { return [] }
         lock.lock()
@@ -644,14 +683,14 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             }
             if !doomed.isEmpty { willRemove?() }
             for id in doomed { try database.run("DELETE FROM messages WHERE record_id = ?", [.text(id)]) }
-            try removeIndexEntries(recordIDs: doomed)
+            try removeVectors(recordIDs: doomed)
             if !doomed.isEmpty { try deleteEmptyConversations() }
             return doomed
         }
     }
 
     /// Deletes every conversation of `source` that is not in `live` (documents deleted from their
-    /// drive), with its messages, people, vectors and terms. Returns the deleted record ids.
+    /// drive), with its messages, people and vectors. Returns the deleted record ids.
     func removeConversations(source: String, notIn live: Set<String>) throws -> [String] {
         lock.lock()
         defer { lock.unlock() }
@@ -668,24 +707,34 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                     try database.run("DELETE FROM \(table) WHERE source = ? AND conv_key = ?", [.text(source), .text(key)])
                 }
             }
-            try removeIndexEntries(recordIDs: doomed)
+            try removeVectors(recordIDs: doomed)
             return doomed
         }
         if !removed.isEmpty { conversationNames.removeAll() }
         return removed
     }
 
+    /// Deletes every message, vector, cursor and conversation. Their bytes are zeroed as they go
+    /// (`secure_delete`); the file keeps its size until `reclaimSpace`. Two calls, because the
+    /// second can fail after the first has already taken effect, and what is in memory must follow
+    /// the first.
     func deleteEverything() throws {
         lock.lock()
         defer { lock.unlock() }
         willRemove?()
         try database.transaction {
-            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors", "terms", "term_documents"] {
+            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors"] {
                 try database.run("DELETE FROM \(table)")
             }
         }
-        try database.execute("VACUUM")
         conversationNames.removeAll()
+    }
+
+    /// Rewrites the file without its free pages.
+    func reclaimSpace() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try database.execute("VACUUM")
     }
 
     func setCursor(_ cursor: String, source: String) throws {
@@ -981,95 +1030,60 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         ).compactMap(stored)
     }
 
-    /// Keyword search restricted to the given conversations. Filter-first, so it never returns a
-    /// message from outside the scope however relevant. Ranks with the tagged term index (BM25 over
-    /// whole words, no decryption); when the index has nothing for the scope, falls back to
-    /// decrypting the conversations' recent messages, which also matches word prefixes.
+    /// The messages of the given conversations that share words with `query`, best first: what
+    /// keyword search uses until `KeywordIndex` has been built. Decrypts the conversations' recent
+    /// messages (`keywordCandidates`) and ranks them, also by word prefix. Filter-first, so it
+    /// never returns a message from outside the scope however relevant.
     func keywordSearch(query: String, conversations: [(source: String, conversationKey: String)], limit: Int) throws -> [StoredMessage] {
-        let indexed = try taggedKeywordSearch(query: query, conversations: conversations, limit: limit)
-        if !indexed.isEmpty { return try indexed.compactMap { try message(recordID: $0) } }
         let candidates = try recentMessages(conversations: conversations, limit: Self.keywordCandidates)
-        let ranked = KeywordScorer.rank(
-            query: query, documents: candidates.map { $0.text + " " + ($0.subject ?? "") }, limit: limit
-        )
+        let ranked = KeywordScorer.rank(query: query, documents: candidates.map(\.searchableText), limit: limit)
         return ranked.map { candidates[$0] }
     }
 
-    /// BM25 over the tagged terms of the given conversations' messages. Record ids, best first.
-    func taggedKeywordSearch(query: String, conversations: [(source: String, conversationKey: String)], limit: Int) throws -> [String] {
-        let terms = Array(Set(MemoryTerms.terms(query)))
-        guard !terms.isEmpty, !conversations.isEmpty else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
-        let scope = conversations.map { _ in "(m.source = ? AND m.conv_key = ?)" }.joined(separator: " OR ")
-        let scopeValues = conversations.flatMap { [MemoryDatabase.Value.text($0.source), .text($0.conversationKey)] }
-        let totals = try database.rows(
-            "SELECT COUNT(*) AS n, AVG(d.length) AS average FROM term_documents d "
-                + "JOIN messages m ON m.record_id = d.record_id WHERE \(scope)",
-            scopeValues
-        ).first
-        let documents = Double(totals?["n"]?.int ?? 0)
-        let averageLength = max(totals?["average"]?.double ?? 1, 1)
-        guard documents > 0 else { return [] }
-        var scores: [String: Double] = [:]
-        for term in terms {
-            let rows = try database.rows(
-                """
-                SELECT t.record_id, t.tf, d.length FROM terms t
-                JOIN term_documents d ON d.record_id = t.record_id
-                JOIN messages m ON m.record_id = t.record_id
-                WHERE t.tag = ? AND (\(scope))
-                """,
-                [.text(termTag(term))] + scopeValues
-            )
-            guard !rows.isEmpty else { continue }
-            let df = Double(rows.count)
-            let idf: Double = Foundation.log(1 + (documents - df + 0.5) / (df + 0.5))
-            for row in rows {
-                guard let recordID = row["record_id"]?.string else { continue }
-                let tf = row["tf"]?.double ?? 0
-                let length = row["length"]?.double ?? averageLength
-                scores[recordID, default: 0] += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / averageLength))
-            }
-        }
-        return scores.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(limit).map(\.key)
+    /// What the keyword index needs of one stored message.
+    struct KeywordMessage: Sendable {
+        let recordID: String
+        let source: String
+        let conversationKey: String
+        /// The message's text and subject, decrypted.
+        let text: String
     }
 
-    /// Keyword search across whole sources without decrypting them: BM25 over the HMAC-tagged
-    /// terms of indexed messages (exact words; no prefix matching). Returns record ids, best first.
-    func taggedKeywordSearch(query: String, sources: [String], limit: Int) throws -> [String] {
-        let terms = Array(Set(MemoryTerms.terms(query)))
-        guard !terms.isEmpty, !sources.isEmpty else { return [] }
+    /// Some of the stored messages, in the order they were stored.
+    struct KeywordPage: Sendable {
+        /// Without the rows that do not decrypt.
+        let messages: [KeywordMessage]
+        /// Where the next page starts; nil when this one reached the end.
+        let nextRowID: Int64?
+    }
+
+    /// Messages of every source stored after `rowID` (0 for the first page), for filling the
+    /// keyword index. By page and row id for the same reasons as `vectorPage`.
+    func keywordPage(after rowID: Int64, limit: Int) throws -> KeywordPage {
         lock.lock()
         defer { lock.unlock() }
-        let sourcePlaceholders = sources.map { _ in "?" }.joined(separator: ",")
-        let sourceValues = sources.map { MemoryDatabase.Value.text($0) }
-        let totals = try database.rows(
-            "SELECT COUNT(*) AS n, AVG(length) AS average FROM term_documents WHERE source IN (\(sourcePlaceholders))", sourceValues
-        ).first
-        let documents = Double(totals?["n"]?.int ?? 0)
-        let averageLength = max(totals?["average"]?.double ?? 1, 1)
-        guard documents > 0 else { return [] }
-        var scores: [String: Double] = [:]
-        for term in terms {
-            let rows = try database.rows(
-                """
-                SELECT t.record_id, t.tf, d.length FROM terms t JOIN term_documents d ON d.record_id = t.record_id
-                WHERE t.tag = ? AND d.source IN (\(sourcePlaceholders))
-                """,
-                [.text(termTag(term))] + sourceValues
-            )
-            guard !rows.isEmpty else { continue }
-            let df = Double(rows.count)
-            let idf: Double = Foundation.log(1 + (documents - df + 0.5) / (df + 0.5))
-            for row in rows {
-                guard let recordID = row["record_id"]?.string else { continue }
-                let tf = row["tf"]?.double ?? 0
-                let length = row["length"]?.double ?? averageLength
-                scores[recordID, default: 0] += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / averageLength))
-            }
+        var messages: [KeywordMessage] = []
+        var read = 0
+        var lastRowID = rowID
+        try database.forEachRow(
+            "SELECT rowid, record_id, source, conv_key, text, subject FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            [.integer(rowID), .integer(Int64(limit))]
+        ) { row in
+            read += 1
+            lastRowID = row[0].int ?? lastRowID
+            guard let recordID = row[1].string, let source = row[2].string, let convKey = row[3].string,
+                  let text = row[4].data.flatMap({ try? vault.open($0) }) else { return }
+            let subject = row[5].data.flatMap { try? vault.open($0) }
+            messages.append(KeywordMessage(recordID: recordID, source: source, conversationKey: convKey,
+                                           text: Self.searchableText(text, subject: subject)))
         }
-        return scores.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(limit).map(\.key)
+        return KeywordPage(messages: messages, nextRowID: read < limit ? nil : lastRowID)
+    }
+
+    /// The words keyword search goes by: a message's text, and a mail's subject with it. In one place
+    /// so a message ranks the same whichever way it reached the index.
+    static func searchableText(_ text: String, subject: String?) -> String {
+        text + " " + (subject ?? "")
     }
 
     func message(recordID: String) throws -> StoredMessage? {

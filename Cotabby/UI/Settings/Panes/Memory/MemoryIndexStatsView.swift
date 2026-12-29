@@ -18,8 +18,7 @@ struct MemoryIndexStatsView: View {
             row("Searchable", searchable)
             if status.setAsideMessages > 0 { row("Not indexed", notIndexed) }
             row("On disk", "Database \(Self.bytes(status.databaseBytes)) · Model \(Self.bytes(status.modelBytes))")
-            row("In RAM", "Vectors \(Self.bytes(Int64(status.vectorBytes)))"
-                + (status.dimensions > 0 ? " · \(status.dimensions.formatted()) dimensions per passage" : ""))
+            row("In RAM", inMemory)
             row("Search", latency(status.searchLatency, noun: "searches"))
             row("Query embedding", latency(status.queryEmbeddingLatency, noun: "queries"))
             row("Indexing", indexing)
@@ -41,6 +40,12 @@ struct MemoryIndexStatsView: View {
         var text = "\(status.passages.formatted()) passages"
         if status.pendingMessages > 0 { text += " · \(status.pendingMessages.formatted()) messages waiting to be indexed" }
         return text
+    }
+
+    private var inMemory: String {
+        "Vectors \(Self.bytes(Int64(status.vectorBytes))) · Keywords "
+            + (status.keywordIndexReady ? Self.bytes(Int64(status.keywordBytes)) : "being prepared")
+            + (status.dimensions > 0 ? " · \(status.dimensions.formatted()) dimensions per passage" : "")
     }
 
     private var notIndexed: String {
