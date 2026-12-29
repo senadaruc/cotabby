@@ -4,7 +4,8 @@ import XCTest
 @testable import Cotabby
 
 /// Pins the memory controller's lifecycle around engines that take a while to start: a start
-/// made stale by a stop or a newer start never attaches (two engines never run on one store), and
+/// made stale by a stop or a newer start never attaches, the store is never opened while an earlier
+/// engine still has it, and
 /// stored memory can be deleted while memory is off, with no engine or model involved.
 ///
 /// The engine factory is injected: the engines here are opened without loading a model, and the
@@ -44,9 +45,41 @@ final class MemoryEngineControllerTests: XCTestCase {
         return controller
     }
 
-    /// Off and on again while the first engine is still starting: the first one, arriving late, is
-    /// stopped instead of replacing the second.
+    /// Off and on again (twice) while the first engine is still opening the store, as it is for tens
+    /// of seconds after an update: nothing opens the store until the first one has stopped, and only
+    /// the newest start opens it then.
     func test_aStartMadeStaleByAStopNeverAttaches() async throws {
+        let gate = Gate()
+        let made = EngineLog()
+        let overlaps = Counter()
+        let controller = makeController { paths, key, modelURL, conditions in
+            if made.first.map({ !$0.isStopped }) == true { overlaps.increment() }
+            let engine = try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: conditions)
+            if made.append(engine) == 1 { gate.wait() }
+            return engine
+        }
+        controller.setEnabled(true)
+        try await waitUntil { made.count == 1 }
+        for _ in 0..<2 {
+            controller.setEnabled(false)
+            controller.setEnabled(true)
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(made.count, 1, "the first one still has the store")
+        XCTAssertEqual(controller.state, .starting)
+        XCTAssertNil(controller.engine)
+
+        gate.open()
+        try await waitUntil { controller.state == .running }
+        XCTAssertEqual(made.count, 2, "the start in between was stale before it opened anything")
+        XCTAssertEqual(overlaps.value, 0)
+        XCTAssertEqual(made.first?.isStopped, true)
+        XCTAssertFalse(controller.engine === made.first, "the late engine is never the running one")
+        XCTAssertEqual(controller.engine?.isStopped, false)
+    }
+
+    /// The same while memory is paused and resumed for the system's load: the resumed start waits too.
+    func test_aResumeWaitsForTheEngineTheSuspensionInterrupted() async throws {
         let gate = Gate()
         let made = EngineLog()
         let controller = makeController { paths, key, modelURL, conditions in
@@ -56,15 +89,36 @@ final class MemoryEngineControllerTests: XCTestCase {
         }
         controller.setEnabled(true)
         try await waitUntil { made.count == 1 }
-        controller.setEnabled(false)
+        controller.suspend(reason: "Memory is full")
+        XCTAssertEqual(controller.state, .paused("Memory is full"))
+        controller.resume()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(made.count, 1)
+        XCTAssertEqual(controller.state, .starting)
+        gate.open()
+        try await waitUntil { controller.state == .running }
+        XCTAssertEqual(made.count, 2)
+        XCTAssertEqual(made.first?.isStopped, true)
+    }
+
+    /// Off and on again while the store is being deleted: the new engine opens after the files are
+    /// gone, never the files being removed.
+    func test_aStartDuringADeletionOpensTheNewStore() async throws {
+        let made = EngineLog()
+        let controller = makeController { paths, key, modelURL, conditions in
+            let engine = try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: conditions)
+            made.append(engine)
+            return engine
+        }
         controller.setEnabled(true)
         try await waitUntil { controller.state == .running }
-        let second = try XCTUnwrap(controller.engine)
-        gate.open()
-        try await waitUntil { made.first?.isStopped == true }
-        XCTAssertTrue(controller.engine === second, "the late engine never replaces the running one")
-        XCTAssertFalse(second.isStopped)
+        let deletion = controller.deleteMemoryData()
+        controller.setEnabled(false)
+        controller.setEnabled(true)
+        await deletion.value
+        try await waitUntil { controller.state == .running }
         XCTAssertEqual(made.count, 2)
+        XCTAssertTrue(controller.hasStoredMemory, "the running engine's file is the one on disk")
     }
 
     /// Sealed settings and no key in the Keychain: nothing makes a new key behind the user's back.
@@ -220,6 +274,13 @@ private nonisolated final class Gate: @unchecked Sendable {
     private let semaphore = DispatchSemaphore(value: 0)
     func wait() { semaphore.wait() }
     func open() { semaphore.signal() }
+}
+
+private nonisolated final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }
 
 /// The engines the factory made, in order.

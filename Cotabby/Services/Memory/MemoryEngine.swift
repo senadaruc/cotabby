@@ -296,6 +296,17 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         embedding.unload()
     }
 
+    /// Stops, and returns once nothing here touches the store any more: the background tasks have
+    /// ended, and so has whatever was writing. The controller waits for this before it opens the
+    /// store again, since the next engine may rewrite the whole file.
+    func stopAndWait() async {
+        let tasks = [indexingTask, keywordTask]
+        stop()
+        for task in tasks { await task?.value }
+        // A sync's page that was being stored when `markStopped` was called; the next one stores nothing.
+        writeLock.withLock {}
+    }
+
     /// Makes every later `ingest` a no-op. Cheap and synchronous, so the controller calls it the
     /// moment memory is switched off, before the slower `stop` runs off the main actor.
     func markStopped() {

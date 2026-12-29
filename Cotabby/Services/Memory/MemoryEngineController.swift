@@ -35,6 +35,10 @@ final class MemoryEngineController: ObservableObject {
     @Published private(set) var status = MemoryEngineStatus()
     /// The running engine; nil while memory is off or starting.
     @Published private(set) var engine: MemoryEngine?
+    /// Whether the store is being rewritten once by the start in flight (`MemoryStore.needsPreparation`),
+    /// for the pane: that start can take tens of seconds. Follows the work, not `state`: memory can be
+    /// switched off and on again while an earlier start is still at it.
+    @Published private(set) var isPreparingStore = false
 
     let paths: MemoryPaths
     let downloads: ModelDownloadManager
@@ -47,8 +51,11 @@ final class MemoryEngineController: ObservableObject {
     /// Counts starts and stops. A start that finishes after a newer start or a stop is stale: its
     /// engine is stopped instead of attached, so two engines never run (or hold the store) at once.
     private var startGeneration = 0
-    /// The start in flight, awaited before the store's files are deleted.
-    private var startTask: Task<Void, Never>?
+    /// The newest start, stop or deletion. Each waits for the one before it, so an engine is only
+    /// opened once the previous one is gone: the first open after an update can rewrite the whole
+    /// store, and a second connection would find it locked, or rewrite it again. Never cleared;
+    /// waiting for a finished one costs nothing.
+    private var lifecycleTask: Task<Void, Never>?
     /// Whether this run already logged the sources whose "Use for answers" was never set.
     private var didLogUnsetAnswerSources = false
     /// Why the engine is held unloaded right now (the Mac's memory is full), or nil. Kept apart from
@@ -178,14 +185,15 @@ final class MemoryEngineController: ObservableObject {
         engine?.markStopped()
         self.engine = nil
         startGeneration += 1
-        let pending = startTask
-        startTask = nil
+        let pending = lifecycleTask
         status = MemoryEngineStatus()
         state = .disabled
-        return Task.detached(priority: .utility) {
-            engine?.stop()
+        let stopping = Task.detached(priority: .utility) {
+            await engine?.stopAndWait()
             await pending?.value
         }
+        lifecycleTask = stopping
+        return stopping
     }
 
     /// Unloads the engine (its embedding model, indexing and searches) while the Mac's memory is
@@ -232,7 +240,7 @@ final class MemoryEngineController: ObservableObject {
         let stopping = stop()
         let paths = MemoryEngine.Paths(dataDirectory: self.paths.dataDirectory)
         let keyStore = keyStore
-        return Task {
+        let deletion = Task {
             await stopping.value
             for suffix in ["", "-wal", "-shm"] {
                 try? FileManager.default.removeItem(atPath: paths.store.path + suffix)
@@ -250,6 +258,10 @@ final class MemoryEngineController: ObservableObject {
             objectWillChange.send()
             if isEnabled { start() }
         }
+        // A start asked for meanwhile must not open the files being removed. The one above comes
+        // after this task too, but does not hold it up: `start` returns at once.
+        lifecycleTask = deletion
+        return deletion
     }
 
     // MARK: - Starting
@@ -273,10 +285,16 @@ final class MemoryEngineController: ObservableObject {
         let keyStore = keyStore
         let conditions = conditionsProvider()
         let makeEngine = makeEngine
-        let previous = startTask
-        startTask = Task {
-            // One start at a time: an earlier, now stale one finishes (and stops its engine) first.
+        let previous = lifecycleTask
+        lifecycleTask = Task {
+            // One engine at a time: an earlier start (stale by now) or stop finishes first.
             await previous?.value
+            // Stale already: opening the store only to close it again would hold up the next start.
+            guard isEnabled, generation == startGeneration else { return }
+            isPreparingStore = await Task.detached(priority: .userInitiated) {
+                MemoryStore.needsPreparation(at: paths.store)
+            }.value
+            defer { isPreparingStore = false }
             do {
                 let engine = try await Task.detached(priority: .userInitiated) { () throws -> MemoryEngine in
                     let key = try Self.rootKey(keyStore, paths: paths)
@@ -284,7 +302,7 @@ final class MemoryEngineController: ObservableObject {
                 }.value
                 guard isEnabled, generation == startGeneration else {
                     engine.markStopped()
-                    await Task.detached { engine.stop() }.value
+                    await Task.detached { await engine.stopAndWait() }.value
                     return
                 }
                 attach(engine)

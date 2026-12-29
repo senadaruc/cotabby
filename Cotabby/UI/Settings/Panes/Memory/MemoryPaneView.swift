@@ -214,7 +214,7 @@ struct MemoryPaneView: View {
         switch controller.state {
         case .disabled: return "Off"
         case .needsModel: return "Needs its embedding model"
-        case .starting: return "Starting…"
+        case .starting: return controller.isPreparingStore ? "Preparing memory's store, once…" : "Starting…"
         case .running:
             let status = controller.status
             return status.isIndexing ? "Running · indexing in the background" : "Running"

@@ -200,6 +200,18 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         return false
     }
 
+    /// Whether opening the store at `path` starts with the one-time rewrite of its file
+    /// (`removeKeywordTablesOnce`), which takes tens of seconds on a large one. Asked before opening,
+    /// so the pane can say so; a wrong answer changes nothing but that text. Through a connection of
+    /// SQLite's, never by reading the file: closing a file descriptor of ours would drop the locks
+    /// another connection in this process holds on it.
+    static func needsPreparation(at path: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: path.path), let database = try? MemoryDatabase(path: path.path) else { return false }
+        let tables = try? database.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('terms', 'term_documents')")
+        if tables?.isEmpty == false { return true }
+        return (try? database.rows("SELECT 1 FROM meta WHERE key = 'vacuum_pending'"))?.isEmpty == false
+    }
+
     /// Drops the keyword tables of earlier builds (`terms`: an HMAC tag per word per message;
     /// `term_documents`) and gives their space back, which was most of the file. Keywords live in
     /// memory now (`KeywordIndex`); nothing else in the store is touched.
