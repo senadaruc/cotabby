@@ -164,6 +164,29 @@ final class KeywordIndexTests: XCTestCase {
         XCTAssertLessThan(index.byteSize, full)
     }
 
+    /// After a compaction the lists cost what they would had the removed messages never been there.
+    func test_compactionGivesTheMemoryOfRemovedPostingsBack() {
+        let words = (0..<50).map { "word\($0)" }.joined(separator: " ")
+        let documents = (0..<2000).map { Document(id: "r\($0)", source: "chat", conversation: "c", text: words) }
+        let index = KeywordIndex()
+        add(documents, to: index)
+        index.remove(recordIDs: Set(documents.dropFirst(500).map(\.id)))
+        let fresh = KeywordIndex()
+        add(Array(documents.prefix(500)), to: fresh)
+        XCTAssertGreaterThan(index.postingByteSize, 0)
+        XCTAssertLessThanOrEqual(index.postingByteSize, fresh.postingByteSize)
+        index.remove(recordIDs: Set(documents.map(\.id)))
+        XCTAssertEqual(index.postingByteSize, 0, "lists left empty cost nothing")
+    }
+
+    /// A message without a searchable word has no postings, but its removal must count all the same.
+    func test_removedMessagesWithoutWordsAreCompactedToo() {
+        let index = KeywordIndex()
+        for _ in 0..<100_000 { index.upsert(recordID: "same", source: "chat", conversationKey: "c", text: "") }
+        XCTAssertEqual(index.documentCount, 1)
+        XCTAssertLessThan(index.byteSize, 10_000)
+    }
+
     /// Counts and document distances past one packed byte (127) and two (16,383) are kept exactly.
     func test_largeCountsAndDistancesAreExact() {
         let index = KeywordIndex()

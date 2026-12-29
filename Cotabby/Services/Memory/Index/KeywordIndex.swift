@@ -96,6 +96,11 @@ nonisolated final class KeywordIndex: @unchecked Sendable {
                 let number = numbers[Int(document)]
                 if number != KeywordIndex.noDocument { result.append(document: number, frequency: frequency) }
             }
+            // What was reserved for postings that are gone (or fit in the struct now) is given back:
+            // an array never shrinks by itself. The copy is as large as its contents.
+            if result.bytes.capacity - result.bytes.count > 16 {
+                result.bytes = result.bytes.withUnsafeBufferPointer { Array($0) }
+            }
             return result
         }
 
@@ -158,6 +163,9 @@ nonisolated final class KeywordIndex: @unchecked Sendable {
         let strings = (documentByRecord.count + groupNumbers.count) * 80
         return postingHeapBytes + termTable + recordTable + recordIDs.capacity * perDocument + strings
     }
+
+    /// The postings' part of `byteSize`. Internal for the tests of compaction.
+    var postingByteSize: Int { lock.withLock { postingHeapBytes } }
 
     func contains(recordID: String) -> Bool { lock.withLock { documentByRecord[recordID] != nil } }
 
@@ -278,9 +286,17 @@ nonisolated final class KeywordIndex: @unchecked Sendable {
     }
 
     /// Rewrites the lists once more than a quarter of their postings belong to removed documents, so
-    /// the cost of reading them all is spread over the many removals that led to it.
+    /// the cost of reading them all is spread over the many removals that led to it. Or once more
+    /// than a quarter of the documents are removed: those without a word leave no postings behind,
+    /// only their own entries.
+    ///
+    /// The lock is held throughout, about 310 ms with 16 million postings, and a search waits for
+    /// it. Acceptable because it is rare (at that size, tens of thousands of messages have to go
+    /// first: a source forgotten, a long retention cut) and because searches run off the main
+    /// thread. Compacting a copy instead would hold the index twice.
     private func compactIfNeededLocked() {
-        guard deadPostings > (livePostings + deadPostings) / 4 else { return }
+        let removedDocuments = groups.count - documentByRecord.count
+        guard deadPostings > (livePostings + deadPostings) / 4 || removedDocuments > groups.count / 4 else { return }
         var numbers = [UInt32](repeating: Self.noDocument, count: groups.count)
         var kept = 0
         for document in groups.indices where groups[document] != Self.removedGroup {

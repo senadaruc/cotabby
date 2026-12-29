@@ -511,7 +511,9 @@ final class MemoryEngineTests: XCTestCase {
     }
 
     /// The same with the build running on its own thread: afterwards the index holds exactly what
-    /// the store does.
+    /// the store does. This passes even without `writeLock` in `addKeywordPage`, since the short
+    /// messages leave almost no time inside a page; the lock is what
+    /// `test_aMessageRemovedWhileItsPageIsAddedStaysRemoved` guards.
     func test_writesDuringTheKeywordBuildAreNeitherLostNorResurrected() throws {
         let count = 300
         func message(_ number: Int, _ text: String) -> MemoryIngestRecord {
