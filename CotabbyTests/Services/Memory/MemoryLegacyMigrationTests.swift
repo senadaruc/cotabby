@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Foundation
 import SQLite3
@@ -198,14 +199,15 @@ final class MemoryLegacyMigrationTests: XCTestCase {
     }
 
     /// A store of today with its record ids already keyed, and the keyword tables put back.
-    private func writeStoreWithKeywordTables() throws {
+    /// `indexingAll` gives every message but the set-aside one a vector of `model`.
+    private func writeStoreWithKeywordTables(model: String = "model@1", indexingAll: Bool = false) throws {
         do {
             let store = try openStore()
             try store.upsert(source: "teams", records: teams)
             try store.upsert(source: "apple_mail", records: oldMail)
-            let messages = try store.unindexedMessages(sources: ["teams"], limit: 10)
-            try store.saveIndexEntries(messages.map { ($0, [($0.recordID, [UInt16](repeating: 15360, count: 4))]) }, model: "model@1")
             try store.setAside(recordIDs: [store.recordID(source: "apple_mail", sourceMessageID: "101")])
+            let messages = try store.unindexedMessages(sources: indexingAll ? ["teams", "apple_mail"] : ["teams"], limit: 10)
+            try store.saveIndexEntries(messages.map { ($0, [($0.recordID, [UInt16](repeating: 15360, count: 4))]) }, model: model)
             try store.setCursor("12", source: "teams")
             try store.setChecked(source: "teams", at: Date(timeIntervalSince1970: 100))
         }
@@ -420,6 +422,97 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         XCTAssertEqual(engine.status.passages, 0)
         XCTAssertEqual(engine.keywords.documentCount, 0)
         XCTAssertEqual(engine.dataGeneration, generation + 2, "before the removal and after")
+    }
+
+    /// The whole upgrade as the app runs it: an earlier build's store and plain settings, opened by
+    /// the controller, stopped, and started again. Nothing the user has is lost or changed, and the
+    /// second start finds nothing left to migrate.
+    @MainActor
+    func test_theControllerUpgradesAnEarlierStoreOnceAndLosesNothing() async throws {
+        let memory = MemoryPaths(root: directory)
+        directory = memory.dataDirectory  // Where this file's helpers find the store.
+        addTeardownBlock { try? FileManager.default.removeItem(at: memory.root) }
+        for folder in [memory.dataDirectory, memory.modelsDirectory] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let modelFile = MemoryEngineController.embeddingModel.filename
+        try Data("GGUF".utf8).write(to: memory.modelsDirectory.appendingPathComponent(modelFile))
+        // As the engine names it (the file's name and size), or the vectors would be another model's.
+        try writeStoreWithKeywordTables(model: (modelFile as NSString).deletingPathExtension + "@4", indexingAll: true)
+        let paths = MemoryEngine.Paths(dataDirectory: memory.dataDirectory)
+        let plain = Data("""
+        {
+          "answers": { "disabled_apps": ["com.apple.mail"], "enabled": true, "minimum_confidence": 0.61 },
+          "index": { "chunk_overlap": 24, "chunk_size": 128, "top_k": 7, "vector_weight": 0.35 },
+          "privacy": { "excluded_conversations": ["other@s.whatsapp.net"], "excluded_participants": ["Bob Example"],
+                       "retention_days": 0 },
+          "sources": { "apple_mail": { "answer_source": true, "enabled": true, "options": {} },
+                       "teams": { "enabled": true, "options": {} } }
+        }
+        """.utf8)
+        try plain.write(to: paths.legacyConfiguration)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let settings = try decoder.decode(MemoryConfiguration.self, from: plain)
+        XCTAssertNotEqual(settings, MemoryConfiguration())
+        let before = try contents()
+        XCTAssertEqual(before["vectors"]?.split(separator: "\n").count, 3)
+        XCTAssertTrue(holdsOldTags())
+
+        let suite = "cotabby-memory-migration-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: MemoryEngineController.enabledDefaultsKey)
+        let embedder = ChoosyEmbedder(refusing: "The invoice for September is attached")
+        let controller = MemoryEngineController(
+            paths: memory, userDefaults: defaults, keyStore: FixedKeyStore(key: key), isOnACPower: { true },
+            makeEngine: { paths, key, modelURL, _ in
+                let engine = try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: {
+                    EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
+                                                       userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
+                }, embedding: embedder)
+                try engine.start()
+                return engine
+            }
+        )
+        Self.retained.append(controller)
+        var preparations = 0
+        let observation = controller.$isPreparingStore.sink { if $0 { preparations += 1 } }
+        defer { observation.cancel() }
+
+        var schemaVersion: Int?
+        for launch in 1...2 {
+            controller.startIfEnabled()
+            let deadline = Date().addingTimeInterval(20)
+            func isSettled() -> Bool {
+                guard let status = controller.engine?.status else { return false }
+                return status.keywordIndexReady && status.setAsideMessages == 1 && status.pendingMessages == 0
+                    && !status.isIndexing && embedder.refusals == launch
+            }
+            while !isSettled(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertTrue(isSettled(), "launch \(launch), \(controller.state)")
+            XCTAssertEqual(controller.engine?.configuration, settings)
+            XCTAssertEqual(controller.engine?.status.passages, 3)
+            XCTAssertEqual(controller.engine?.cursor(source: "teams"), "12")
+            XCTAssertEqual(controller.engine?.keywords.documentCount, 4)
+            await controller.stop().value
+
+            XCTAssertEqual(preparations, 1, "launch \(launch): said while the file is rewritten, and only then")
+            XCTAssertEqual(embedder.refusals, launch, "the set-aside message is tried once per launch")
+            try assertIntact(before)
+            try assertNoKeywordTables(pending: 0)
+            XCTAssertFalse(holdsOldTags())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.legacyConfiguration.path))
+            let sealed = MemoryEngine.loadConfiguration(paths, vault: MemoryVault(rootKey: key))
+            XCTAssertEqual(sealed.outcome, .sealed)
+            XCTAssertEqual(sealed.configuration, settings)
+            // Every VACUUM and every dropped or created table moves it.
+            let database = try RawDatabase(storeURL)
+            defer { database.close() }
+            let version = try database.count("PRAGMA schema_version")
+            if let schemaVersion { XCTAssertEqual(version, schemaVersion, "the second start rewrites nothing") }
+            schemaVersion = version
+        }
     }
 
     // MARK: - Record ids
@@ -755,6 +848,28 @@ private final class StillEmbedder: PassageEmbedding, @unchecked Sendable {
     func unload() {}
     func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
     func embedPassages(_ texts: [String]) throws -> [[Float]] { throw EmbeddingCore.EmbeddingError.notLoaded }
+}
+
+/// A model that manages every text except those containing `refusing`.
+private final class ChoosyEmbedder: PassageEmbedding, @unchecked Sendable {
+    private let refusing: String
+    private let lock = NSLock()
+    private var refusalCount = 0
+
+    init(refusing: String) { self.refusing = refusing }
+
+    var refusals: Int { lock.withLock { refusalCount } }
+
+    func load(modelPath: String) throws {}
+    func unload() {}
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
+    func embedPassages(_ texts: [String]) throws -> [[Float]] {
+        if texts.contains(where: { $0.contains(refusing) }) {
+            lock.withLock { refusalCount += 1 }
+            throw EmbeddingCore.EmbeddingError.failed
+        }
+        return texts.map { _ in [1, 0, 0, 0] }
+    }
 }
 
 /// The fixture's direct line to the SQLite file, standing in for what the earlier code wrote.
