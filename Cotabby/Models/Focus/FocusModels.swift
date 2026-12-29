@@ -26,6 +26,9 @@ nonisolated struct FocusedInputSessionIdentity: Hashable, Sendable {
     let focusedURLString: String?
     let windowTitle: String?
     let fieldPlaceholder: String?
+    /// Who a mail being written goes to. A changed audience is another writing session: a ghost or a
+    /// running generation made with the old recipients' history must not outlive them.
+    let composeRecipients: ComposeRecipients?
 }
 
 /// Describes how trustworthy the resolved caret rect is.
@@ -427,6 +430,11 @@ nonisolated struct FocusedInputSnapshot: Equatable {
     /// The open conversation's name in chat apps whose window title stays the same between chats
     /// (`ConversationHeaderPolicy`); nil everywhere else.
     let conversationTitle: String?
+    /// The people in the compose window's own recipient fields, when the field is a mail's body and
+    /// all of them were read for certain (`ComposeRecipientReading`); nil everywhere else and
+    /// whenever in doubt. Captured with the text, so memory is searched for the audience the text was
+    /// typed for.
+    let composeRecipients: ComposeRecipients?
 
     /// The title that identifies this window for the field icon's per-window choices.
     var featureScopeWindowTitle: String? {
@@ -476,6 +484,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         fieldPlaceholder: String? = nil,
         appFocusedWindowTitle: String? = nil,
         conversationTitle: String? = nil,
+        composeRecipients: ComposeRecipients? = nil,
         hostTextMetrics: HostTextMetrics? = nil,
         elementFrameRect: CGRect? = nil,
         hostMarkedTextRange: NSRange? = nil,
@@ -508,6 +517,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         self.fieldPlaceholder = fieldPlaceholder
         self.appFocusedWindowTitle = appFocusedWindowTitle
         self.conversationTitle = conversationTitle
+        self.composeRecipients = composeRecipients
         self.hostTextMetrics = hostTextMetrics
         self.elementFrameRect = elementFrameRect
         self.hostMarkedTextRange = hostMarkedTextRange
@@ -532,7 +542,7 @@ nonisolated struct FocusedInputSnapshot: Equatable {
         FocusedInputSessionIdentity(
             processIdentifier: processIdentifier, bundleIdentifier: bundleIdentifier,
             focusChangeSequence: focusChangeSequence, focusedURLString: focusedURLString,
-            windowTitle: windowTitle, fieldPlaceholder: fieldPlaceholder
+            windowTitle: windowTitle, fieldPlaceholder: fieldPlaceholder, composeRecipients: composeRecipients
         )
     }
 

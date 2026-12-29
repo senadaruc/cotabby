@@ -85,6 +85,26 @@ final class RewriteMemoryGathererTests: XCTestCase {
         XCTAssertTrue(search.scopes.isEmpty)
     }
 
+    /// Knowing the recipients changes nothing here: a rewrite can be sent to an endpoint, so mail
+    /// history stays out of it.
+    func test_aMailWithKnownRecipientsStillGetsNoMemory() async throws {
+        let search = StubSearch()
+        search.resultsBySources[["apple_mail"]] = MemorySearchResult(scope: "audience", conversation: nil, elapsedMs: 1,
+                                                                     hits: [hit("Charlie asked about hiking")])
+        let gatherer = RewriteMemoryGatherer(search: search, sourcesByBundle: { ["com.apple.mail": ["apple_mail"]] })
+        Self.retained.append(gatherer)
+        let mail = CotabbyTestFixtures.focusedInputSnapshot(
+            bundleIdentifier: "com.apple.mail", windowTitle: "Re: Hiking",
+            composeRecipients: try XCTUnwrap(
+                ComposeRecipientParser.audience(to: .entries(["charlie@example.com"]), cc: .absent, bcc: .absent)
+            )
+        )
+
+        let memory = await gatherer.gather(for: mail, selection: "the book for hiking")
+        XCTAssertNil(memory)
+        XCTAssertTrue(search.scopes.isEmpty)
+    }
+
     func test_windowMemorySwitchOffGivesNoMemory() async {
         let search = StubSearch()
         search.resultsBySources[["whatsapp"]] = MemorySearchResult(scope: "conversation", conversation: conversation, elapsedMs: 1,

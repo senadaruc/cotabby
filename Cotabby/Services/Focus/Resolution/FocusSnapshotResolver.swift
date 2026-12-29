@@ -80,13 +80,17 @@ struct FocusSnapshotResolver {
     private let caretAdvanceSamples = CaretAdvanceSampleStore()
     /// Measures the cursor of terminals whose text area reports none (Ghostty); nil disables that.
     private let terminalCursorProvider: (any TerminalCursorProviding)?
+    /// Reads who a mail being written is for; asked only for a mail app's compose body.
+    private let composeRecipientReader: any ComposeRecipientReading
 
     init(
         geometryResolver: AXTextGeometryResolver? = nil,
-        terminalCursorProvider: (any TerminalCursorProviding)? = nil
+        terminalCursorProvider: (any TerminalCursorProviding)? = nil,
+        composeRecipientReader: (any ComposeRecipientReading)? = nil
     ) {
         self.geometryResolver = geometryResolver ?? AXTextGeometryResolver()
         self.terminalCursorProvider = terminalCursorProvider
+        self.composeRecipientReader = composeRecipientReader ?? NoComposeRecipientReader()
     }
 
     /// Drops the cached static-text-run walk so the next capture pays a fresh one. Called through
@@ -283,6 +287,10 @@ struct FocusSnapshotResolver {
             .headerIdentifier(forBundleIdentifier: bundleIdentifier)
             .flatMap { AXHelper.titleOfElement(withIdentifier: $0, near: resolvedCandidate.element) }
             .flatMap(ConversationHeaderPolicy.cleanedTitle)
+        let composeRecipients = self.composeRecipients(
+            for: resolvedCandidate.element, role: resolvedCandidate.role,
+            isSecure: resolvedCandidate.isSecure, bundleIdentifier: bundleIdentifier
+        )
         let fieldPlaceholder = resolvedCandidate.isSecure ? nil : AXHelper.stringValue(
             for: kAXPlaceholderValueAttribute as CFString, on: resolvedCandidate.element
         )
@@ -354,6 +362,7 @@ struct FocusSnapshotResolver {
             fieldPlaceholder: fieldPlaceholder,
             appFocusedWindowTitle: appFocusedWindowTitle,
             conversationTitle: conversationTitle,
+            composeRecipients: composeRecipients,
             hostTextMetrics: Self.mergingRunLinePitch(hostTextMetrics, edges: observedContentEdges),
             elementFrameRect: resolvedCandidate.elementFrameRect,
             hostMarkedTextRange: resolvedCandidate.markedTextRange ?? chromiumCompletionRange ?? smartComposeRange,
@@ -383,6 +392,18 @@ struct FocusSnapshotResolver {
             capability: .supported,
             context: context
         )
+    }
+
+    /// Who the mail being written goes to, read on every capture like the window title: the recipients
+    /// can change while the body keeps focus, and a cached audience would hide exactly that. Any other
+    /// field costs a set lookup and no Accessibility call.
+    func composeRecipients(
+        for element: AXUIElement, role: String, isSecure: Bool, bundleIdentifier: String
+    ) -> ComposeRecipients? {
+        guard ComposeBodyPolicy.mightBeComposeBody(bundleIdentifier: bundleIdentifier, role: role, isSecure: isSecure) else {
+            return nil
+        }
+        return composeRecipientReader.recipients(for: element, bundleIdentifier: bundleIdentifier)
     }
 
     /// Why a field Cotabby can read is still one it must not complete in, or nil when it may: a

@@ -52,6 +52,8 @@ struct FocusedInputContext: Equatable, Sendable {
     /// resolved against the window it was typed in.
     let featureScopeWindowTitle: String?
     let fieldPlaceholder: String?
+    /// The mail's audience as captured with the text (`FocusedInputSnapshot.composeRecipients`).
+    let composeRecipients: ComposeRecipients?
     let focusedURLString: String?
     let isIntegratedTerminal: Bool
     /// Carries the immutable focus-observation identity across debounce/generation boundaries.
@@ -87,6 +89,7 @@ struct FocusedInputContext: Equatable, Sendable {
         windowTitle = snapshot.windowTitle
         featureScopeWindowTitle = snapshot.featureScopeWindowTitle
         fieldPlaceholder = snapshot.fieldPlaceholder
+        composeRecipients = snapshot.composeRecipients
         focusedURLString = snapshot.focusedURLString
         isIntegratedTerminal = snapshot.isIntegratedTerminal
         focusChangeSequence = snapshot.focusChangeSequence
@@ -141,7 +144,7 @@ struct FocusedInputContext: Equatable, Sendable {
         FocusedInputSessionIdentity(
             processIdentifier: processIdentifier, bundleIdentifier: bundleIdentifier,
             focusChangeSequence: focusChangeSequence, focusedURLString: focusedURLString,
-            windowTitle: windowTitle, fieldPlaceholder: fieldPlaceholder
+            windowTitle: windowTitle, fieldPlaceholder: fieldPlaceholder, composeRecipients: composeRecipients
         )
     }
 

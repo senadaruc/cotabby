@@ -91,6 +91,8 @@ nonisolated enum SpeculativeAcceptanceContext {
             // The per-window scope key reads these; keep it the same across the speculative copy.
             appFocusedWindowTitle: snapshot.appFocusedWindowTitle,
             conversationTitle: snapshot.conversationTitle,
+            // Part of the session identity: without it the copy would belong to another session.
+            composeRecipients: snapshot.composeRecipients,
             hostTextMetrics: snapshot.hostTextMetrics,
             elementFrameRect: snapshot.elementFrameRect,
             hostMarkedTextRange: snapshot.hostMarkedTextRange

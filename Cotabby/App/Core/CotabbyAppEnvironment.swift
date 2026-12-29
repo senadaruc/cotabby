@@ -158,7 +158,9 @@ final class CotabbyAppEnvironment {
                     for: bundleIdentifier
                 )
             },
-            terminalCursorProvider: terminalCursorTracker
+            terminalCursorProvider: terminalCursorTracker,
+            // No mail app's recipient fields are read yet, so a mail being written gets no memory.
+            composeRecipientReader: NoComposeRecipientReader()
         )
         // A click is how a user leaves a composer inside the same app, so the focus tracker hears
         // about it too: a field that vanishes right after a click is published at once rather than

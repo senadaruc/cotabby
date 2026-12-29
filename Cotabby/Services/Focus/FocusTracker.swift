@@ -91,7 +91,8 @@ final class FocusTracker {
         selfCaptureAllowedElementIdentifier: String? = nil,
         isCaptureSuppressedForBundle: @escaping @MainActor (String?) -> Bool = { _ in false },
         snapshotResolver: FocusSnapshotResolver? = nil,
-        terminalCursorProvider: (any TerminalCursorProviding)? = nil
+        terminalCursorProvider: (any TerminalCursorProviding)? = nil,
+        composeRecipientReader: (any ComposeRecipientReading)? = nil
     ) {
         self.pollInterval = pollInterval
         self.permissionProvider = permissionProvider
@@ -101,7 +102,9 @@ final class FocusTracker {
         // Default resolver construction must happen inside the actor-isolated initializer body.
         // Swift evaluates default parameter expressions before entering the `@MainActor` context.
         self.snapshotResolver = snapshotResolver
-            ?? FocusSnapshotResolver(terminalCursorProvider: terminalCursorProvider)
+            ?? FocusSnapshotResolver(
+                terminalCursorProvider: terminalCursorProvider, composeRecipientReader: composeRecipientReader
+            )
     }
 
     /// Starts periodic AX polling and immediately captures an initial snapshot.

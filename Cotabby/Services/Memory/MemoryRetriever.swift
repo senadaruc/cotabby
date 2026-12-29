@@ -6,8 +6,9 @@ import Logging
 /// the local memory engine, without ever making a suggestion wait for them.
 ///
 /// How a request gets memory:
-/// 1. `ConversationScopeResolver` turns the focused app and window into a scope (the chat name,
-///    within the app's enabled memory sources; mail gets none), and builds a stable query. The
+/// 1. `ConversationScopeResolver` turns the focused app and window into a scope (the chat name, or
+///    for a mail exactly the people in its recipient fields and nothing when those are not known,
+///    within the app's enabled memory sources), and builds a stable query. The
 ///    window's name is the one per-window feature choices use (`featureScopeWindowTitle`): in
 ///    WhatsApp, whose window is always titled "WhatsApp", it is the open chat's name read from its
 ///    header.
@@ -116,7 +117,8 @@ final class MemoryRetriever: SuggestionMemoryProviding {
         guard let scope = ConversationScopeResolver.scope(
                   bundleIdentifier: context.bundleIdentifier,
                   conversationTitle: context.featureScopeWindowTitle,
-                  sourcesByBundle: sourcesByBundle
+                  sourcesByBundle: sourcesByBundle,
+                  recipients: context.composeRecipients
               ) else { return [] }
         let windowKey = WindowFeatureScope.windowKey(
             bundleIdentifier: context.bundleIdentifier, windowTitle: context.featureScopeWindowTitle
@@ -125,6 +127,8 @@ final class MemoryRetriever: SuggestionMemoryProviding {
 
         let key = CacheKey(scope: scope, query: ConversationScopeResolver.query(precedingText: context.precedingText, scope: scope))
         lastRequested = key
+        // A mail before its first complete block: there is nothing to search for yet.
+        guard !key.query.isEmpty else { return [] }
         let (cached, latest): ([String]?, [String]?) = memory.withDataGeneration { generation in
             dropCachesIfStale(memory, generation: generation)
             return (cache[key], latestByScope[scope])
@@ -159,8 +163,9 @@ final class MemoryRetriever: SuggestionMemoryProviding {
         let search = search
         let started = Date()
         var scope = MemoryEngine.Scope()
-        scope.title = key.scope.title
+        scope.title = key.scope.audience == nil ? key.scope.title : nil
         scope.sources = key.scope.sources
+        scope.audience = key.scope.audience
         Task { [weak self] in
             let result: MemorySearchResult? = await Task.detached(priority: .userInitiated) {
                 search(engine, key.query, scope)

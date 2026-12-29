@@ -18,6 +18,8 @@ nonisolated struct FocusedInputPollingSignature: Equatable {
     let windowTitle: String?
     let focusedURLString: String?
     let fieldPlaceholder: String?
+    /// A mail whose recipients changed is a new writing session even though the body kept focus.
+    let composeRecipients: ComposeRecipients?
 
     init(context: FocusedInputSnapshot) {
         bundleIdentifier = context.bundleIdentifier
@@ -27,6 +29,7 @@ nonisolated struct FocusedInputPollingSignature: Equatable {
         windowTitle = context.windowTitle
         focusedURLString = context.focusedURLString
         fieldPlaceholder = context.fieldPlaceholder
+        composeRecipients = context.composeRecipients
         fieldAnchor = FieldAnchor(
             inputFrame: context.inputFrameRect,
             fallbackElementIdentifier: context.elementIdentifier
@@ -41,7 +44,8 @@ nonisolated struct FocusedInputPollingSignature: Equatable {
     func continuesField(of previous: FocusedInputPollingSignature) -> Bool {
         guard bundleIdentifier == previous.bundleIdentifier, processIdentifier == previous.processIdentifier,
               role == previous.role, subrole == previous.subrole, windowTitle == previous.windowTitle,
-              focusedURLString == previous.focusedURLString, fieldPlaceholder == previous.fieldPlaceholder
+              focusedURLString == previous.focusedURLString, fieldPlaceholder == previous.fieldPlaceholder,
+              composeRecipients == previous.composeRecipients
         else { return false }
         return fieldAnchor.continues(previous.fieldAnchor)
     }

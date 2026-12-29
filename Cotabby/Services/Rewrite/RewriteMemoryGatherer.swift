@@ -8,8 +8,9 @@ import Foundation
 /// memory sources, by the same rules autocomplete's memory follows (`ConversationScopeResolver`):
 /// the engine's search stays in that conversation, then widens only to conversations with exactly
 /// the same people. A title never crosses into another app's history (a WhatsApp chat named
-/// "Charlie" is not the Teams chat or the mail thread of another Charlie), and mail gets no
-/// conversation from its window or body at all, so a rewrite in Mail or Outlook has no memory.
+/// "Charlie" is not the Teams chat or the mail thread of another Charlie), and a rewrite in
+/// Mail or Outlook has no memory: its window and body name no conversation, and the recipients
+/// autocomplete goes by are left out on purpose, because a rewrite can be sent to an endpoint.
 /// Style examples come from the same conversation, the user's own messages only.
 /// Nil when nothing is found: the popup then says "No memory for this person".
 /// Built by `CotabbyAppEnvironment`; used by `SelectionRewriteCoordinator`.

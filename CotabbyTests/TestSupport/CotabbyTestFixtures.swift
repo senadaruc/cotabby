@@ -32,6 +32,7 @@ enum CotabbyTestFixtures {
         focusedURLString: String? = nil,
         windowTitle: String? = nil,
         fieldPlaceholder: String? = nil,
+        composeRecipients: ComposeRecipients? = nil,
         hostMarkedTextRange: NSRange? = nil,
         selectedText: String = "",
         hostSelection: NSRange? = nil,
@@ -63,6 +64,7 @@ enum CotabbyTestFixtures {
             focusedURLString: focusedURLString,
             windowTitle: windowTitle,
             fieldPlaceholder: fieldPlaceholder,
+            composeRecipients: composeRecipients,
             hostMarkedTextRange: hostMarkedTextRange,
             selectedText: selectedText,
             hostSelection: hostSelection,
@@ -90,6 +92,7 @@ enum CotabbyTestFixtures {
         focusedURLString: String? = nil,
         windowTitle: String? = nil,
         fieldPlaceholder: String? = nil,
+        composeRecipients: ComposeRecipients? = nil,
         generation: UInt64 = 1
     ) -> FocusedInputContext {
         FocusedInputContext(
@@ -112,7 +115,8 @@ enum CotabbyTestFixtures {
                 focusChangeSequence: focusChangeSequence,
                 focusedURLString: focusedURLString,
                 windowTitle: windowTitle,
-                fieldPlaceholder: fieldPlaceholder
+                fieldPlaceholder: fieldPlaceholder,
+                composeRecipients: composeRecipients
             ),
             generation: generation
         )

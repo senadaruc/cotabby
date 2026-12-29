@@ -54,6 +54,79 @@ final class ConversationMemoryTests: XCTestCase {
         XCTAssertEqual(engine.search(query: "invoice", scope: scope).scope, "none", "the engine never resolves a mail subject")
     }
 
+    /// With its recipients known, a mail is scoped by them and by nothing the window or body says.
+    func test_aMailWithKnownRecipientsIsScopedByThemAlone() throws {
+        let recipients = try Self.recipients("can@example.com", "ayse@example.com")
+        let mail = ["com.apple.mail": ["apple_mail"], "net.whatsapp.WhatsApp": ["whatsapp"]]
+        func scope(_ bundle: String, _ title: String?) -> ConversationScope? {
+            ConversationScopeResolver.scope(
+                bundleIdentifier: bundle, conversationTitle: title, sourcesByBundle: mail, recipients: recipients
+            )
+        }
+        let expected = ConversationScope(title: "", sources: ["apple_mail"], audience: ["ayse@example.com", "can@example.com"])
+        XCTAssertEqual(scope("com.apple.mail", "Re: Invoice"), expected)
+        XCTAssertEqual(scope("com.apple.mail", nil), expected)
+        XCTAssertNil(scope("com.microsoft.Outlook", "Re: Invoice"), "no enabled mail source")
+        XCTAssertEqual(scope("net.whatsapp.WhatsApp", "Ayşe"), ConversationScope(title: "Ayşe", sources: ["whatsapp"]),
+                       "other apps ignore them")
+
+        XCTAssertEqual(ConversationScopeResolver.query(precedingText: "about the", scope: expected), "", "never the subject")
+        let eight = "one two three four five six seven eight"
+        XCTAssertEqual(ConversationScopeResolver.query(precedingText: eight + " nine", scope: expected), eight)
+    }
+
+    /// The whole way through the retriever: nothing is searched before the first complete block, then
+    /// only mail with exactly the recipients is, and another audience is never served from the cache.
+    @MainActor
+    func test_theRetrieverSearchesMailByItsRecipients() async throws {
+        let engine = try Self.memoryWithOneChat(ingesting: false)
+        try engine.updateConfiguration { $0.sources["apple_mail"] = MemorySourceSettings(enabled: true) }
+        try engine.ingest(source: "apple_mail", records: ["ayse@example.com", "can@example.com"].map {
+            MemoryIngestRecord(sourceMessageID: $0, conversationID: "77|\($0)", conversationTitle: "Invoice", sender: "Someone",
+                               isFromMe: false, timestamp: Date(), text: "the invoice total agreed with \($0)",
+                               participants: [$0], subject: "Invoice")
+        }, cursor: nil)
+        let scopes = ScopeLog()
+        let retriever = MemoryRetriever(engine: { engine }, search: { engine, query, scope in
+            scopes.append(scope)
+            return engine.search(query: query, scope: scope)
+        })
+        Self.retained.append(retriever)
+        retriever.updateSources(engine.sources())
+        func body(_ text: String, _ recipients: ComposeRecipients?) -> FocusedInputContext {
+            CotabbyTestFixtures.focusedInputContext(bundleIdentifier: "com.apple.mail", precedingText: text,
+                                                    windowTitle: "Re: Invoice", composeRecipients: recipients)
+        }
+        let draft = "Thanks a lot, about the invoice total we agreed "
+        let ayse = try Self.recipients("ayse@example.com")
+        XCTAssertEqual(retriever.memorySnippets(for: body("Thanks, the invoice", ayse), engine: .llamaOpenSource), [])
+        XCTAssertEqual(retriever.memorySnippets(for: body(draft, nil), engine: .llamaOpenSource), [])
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(scopes.all, [], "nothing is searched without recipients or before the first block")
+
+        let ready = expectation(description: "memory ready")
+        retriever.onMemoryReady = { ready.fulfill() }
+        XCTAssertEqual(retriever.memorySnippets(for: body(draft, ayse), engine: .llamaOpenSource), [])
+        await fulfillment(of: [ready], timeout: 5)
+        retriever.onMemoryReady = nil
+        let lines = retriever.memorySnippets(for: body(draft, ayse), engine: .llamaOpenSource)
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertTrue(lines.first?.hasSuffix("the invoice total agreed with ayse@example.com") ?? false)
+        var expected = MemoryEngine.Scope()
+        expected.sources = ["apple_mail"]
+        expected.audience = ["ayse@example.com"]
+        XCTAssertEqual(scopes.all, [expected], "the audience, and no title")
+
+        let both = try Self.recipients("ayse@example.com", "can@example.com")
+        XCTAssertEqual(retriever.memorySnippets(for: body(draft, both), engine: .llamaOpenSource), [])
+        XCTAssertEqual(retriever.memorySnippets(for: body(draft, nil), engine: .llamaOpenSource), [])
+        XCTAssertEqual(retriever.memorySnippets(for: body(draft, ayse), engine: .openAICompatible), [], "endpoint never")
+    }
+
+    private static func recipients(_ addresses: String...) throws -> ComposeRecipients {
+        try XCTUnwrap(ComposeRecipientParser.audience(to: .entries(addresses), cc: .absent, bcc: .absent))
+    }
+
     func test_teamsWindowTitlesNameTheOpenConversation() {
         let teams = ["com.microsoft.teams2": ["teams"]]
         XCTAssertEqual(
@@ -313,6 +386,24 @@ private nonisolated final class LockedCounter: @unchecked Sendable {
         defer { lock.unlock() }
         value += 1
         return value
+    }
+}
+
+/// The scopes a retriever's lookups asked for, in order.
+private nonisolated final class ScopeLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scopes: [MemoryEngine.Scope] = []
+
+    var all: [MemoryEngine.Scope] {
+        lock.lock()
+        defer { lock.unlock() }
+        return scopes
+    }
+
+    func append(_ scope: MemoryEngine.Scope) {
+        lock.lock()
+        defer { lock.unlock() }
+        scopes.append(scope)
     }
 }
 

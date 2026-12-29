@@ -46,12 +46,14 @@ final class FocusedInputPollingSignatureTests: XCTestCase {
 
     /// Every identity fact must match for continuity, even when the composer geometry is reused
     /// verbatim (a chat app swapping conversations inside one window is the motivating case).
-    func test_identityFactsDistinguishReusedComposerAndBreakContinuity() {
+    func test_identityFactsDistinguishReusedComposerAndBreakContinuity() throws {
         let original = FocusedInputPollingSignature(context: CotabbyTestFixtures.focusedInputSnapshot())
         let changes: [(label: String, snapshot: FocusedInputSnapshot)] = [
             ("url", CotabbyTestFixtures.focusedInputSnapshot(focusedURLString: "https://chat.example/conversation/two")),
             ("window title", CotabbyTestFixtures.focusedInputSnapshot(windowTitle: "Another conversation")),
             ("placeholder", CotabbyTestFixtures.focusedInputSnapshot(fieldPlaceholder: "Message #another-channel")),
+            ("recipients", CotabbyTestFixtures.focusedInputSnapshot(composeRecipients: try XCTUnwrap(
+                ComposeRecipientParser.audience(to: .entries(["ayse@example.com"]), cc: .absent, bcc: .absent)))),
             ("pid", CotabbyTestFixtures.focusedInputSnapshot(processIdentifier: 456)),
             ("bundle", CotabbyTestFixtures.focusedInputSnapshot(bundleIdentifier: "com.example.Other")),
             ("role", CotabbyTestFixtures.focusedInputSnapshot(role: "AXTextArea")),

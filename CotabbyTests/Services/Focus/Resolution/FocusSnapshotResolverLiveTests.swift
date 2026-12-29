@@ -113,6 +113,37 @@ final class FocusSnapshotResolverLiveTests: XCTestCase {
         XCTAssertEqual(context.resolvedFieldStyle?.fontPointSize, 13)
     }
 
+    /// The recipient reader is asked only for a mail app's body, and the one the app ships with knows
+    /// nobody: a mail body then has no recipients, hence no memory.
+    func test_composeRecipientsAreReadOnlyForAMailBody() throws {
+        let reader = RecordingRecipientReader()
+        let resolver = FocusSnapshotResolver(composeRecipientReader: reader)
+        let element = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        func read(_ resolver: FocusSnapshotResolver, _ bundle: String, _ role: String, secure: Bool = false) -> ComposeRecipients? {
+            resolver.composeRecipients(for: element, role: role, isSecure: secure, bundleIdentifier: bundle)
+        }
+        XCTAssertNil(read(resolver, "com.google.Chrome", "AXWebArea"))
+        XCTAssertNil(read(resolver, "com.apple.mail", "AXTextField"))
+        XCTAssertNil(read(resolver, "com.apple.mail", "AXWebArea", secure: true))
+        XCTAssertEqual(reader.asked, [])
+        XCTAssertEqual(read(resolver, "com.apple.mail", "AXWebArea")?.addresses, ["ayse@example.com"])
+        XCTAssertEqual(reader.asked, ["com.apple.mail"])
+        for bundle in ConversationScopeResolver.mailBundleIdentifiers {
+            XCTAssertNil(read(FocusSnapshotResolver(), bundle, "AXWebArea"), bundle)
+        }
+    }
+
+    /// A whole capture of an ordinary field never reaches the reader.
+    func test_resolveSnapshot_neverAsksForRecipientsOutsideMail() throws {
+        let elements = try requireElements()
+        let reader = RecordingRecipientReader()
+        let snapshot = FocusSnapshotResolver(composeRecipientReader: reader).resolveSnapshot(
+            focusedElement: elements.text, application: NSRunningApplication.current, focusChangeSequence: 1
+        )
+        XCTAssertNil(try XCTUnwrap(snapshot.context).composeRecipients)
+        XCTAssertEqual(reader.asked, [])
+    }
+
     func test_resolveSnapshot_selectionRangeBlocksAssistance() throws {
         let elements = try requireElements()
         Self.textView?.setSelectedRange(NSRange(location: 0, length: 4))
@@ -199,5 +230,16 @@ final class FocusSnapshotResolverLiveTests: XCTestCase {
         )
         XCTAssertTrue(context.precedingText.allSatisfy { $0 == "a" })
         XCTAssertEqual(context.trailingText, "tail")
+    }
+}
+
+/// Answers with one recipient and records which apps it was asked about.
+@MainActor
+private final class RecordingRecipientReader: ComposeRecipientReading {
+    private(set) var asked: [String] = []
+
+    func recipients(for focusedElement: AXUIElement, bundleIdentifier: String) -> ComposeRecipients? {
+        asked.append(bundleIdentifier)
+        return ComposeRecipientParser.audience(to: .entries(["ayse@example.com"]), cc: .absent, bcc: .absent)
     }
 }

@@ -23,7 +23,8 @@ final class FocusTrackingModel: ObservableObject {
         selfCaptureAllowedElementIdentifier: String? = nil,
         isCaptureSuppressedForBundle: @escaping @MainActor (String?) -> Bool = { _ in false },
         publishesPollingEvents: Bool = false,
-        terminalCursorProvider: (any TerminalCursorProviding)? = nil
+        terminalCursorProvider: (any TerminalCursorProviding)? = nil,
+        composeRecipientReader: (any ComposeRecipientReading)? = nil
     ) {
         self.ignoredBundleIdentifier = ignoredBundleIdentifier
         tracker = FocusTracker(
@@ -31,7 +32,8 @@ final class FocusTrackingModel: ObservableObject {
             ignoredBundleIdentifier: ignoredBundleIdentifier,
             selfCaptureAllowedElementIdentifier: selfCaptureAllowedElementIdentifier,
             isCaptureSuppressedForBundle: isCaptureSuppressedForBundle,
-            terminalCursorProvider: terminalCursorProvider
+            terminalCursorProvider: terminalCursorProvider,
+            composeRecipientReader: composeRecipientReader
         )
         snapshot = tracker.snapshot
         latestExternalApplication = tracker.snapshot.externalApplicationIdentity(
