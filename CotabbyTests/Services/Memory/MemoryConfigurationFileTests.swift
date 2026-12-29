@@ -46,9 +46,9 @@ final class MemoryConfigurationFileTests: XCTestCase {
         )
     }
 
-    private func record(_ text: String, daysAgo: Double) -> MemoryIngestRecord {
+    private func record(_ text: String, daysAgo: Double, in conversation: String = "chat") -> MemoryIngestRecord {
         MemoryIngestRecord(
-            sourceMessageID: text, conversationID: "chat", conversationTitle: "Chat", sender: "Ayşe", isFromMe: false,
+            sourceMessageID: text, conversationID: conversation, conversationTitle: "Chat", sender: "Ayşe", isFromMe: false,
             timestamp: Date().addingTimeInterval(-daysAgo * 86_400), text: text, participants: [], subject: nil
         )
     }
@@ -185,6 +185,31 @@ final class MemoryConfigurationFileTests: XCTestCase {
         try next.start()
         defer { next.stop() }
         XCTAssertEqual(storedMessages(next), 1)
+    }
+
+    /// A never-remember entry whose save fails is not in force, does not look it, and is still a
+    /// change when it is tried again.
+    func test_aFailedSaveChangesNothingAndTheRetryPurges() throws {
+        let engine = try makeEngine()
+        try engine.updateConfiguration {
+            $0.sources["apple_mail"] = MemorySourceSettings(enabled: true)
+            $0.privacy.retentionDays = 0
+        }
+        try engine.ingest(source: "apple_mail", records: [record("private", daysAgo: 1)], cursor: "1")
+        let before = engine.configuration
+        let onDisk = try Data(contentsOf: paths.configuration)
+
+        // No new file can be made in the folder; the store's own files are open already.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        XCTAssertThrowsError(try engine.updateConfiguration { $0.privacy.excludedConversations = ["chat"] })
+        XCTAssertEqual(engine.configuration, before)
+        XCTAssertEqual(try Data(contentsOf: paths.configuration), onDisk)
+        XCTAssertEqual(storedMessages(engine), 1)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try engine.updateConfiguration { $0.privacy.excludedConversations = ["chat"] }
+        XCTAssertEqual(storedMessages(engine), 0)
+        XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).configuration.privacy.excludedConversations, ["chat"])
     }
 
     /// Wrong key or cut short, with nothing else to go by: writes are refused until the user starts

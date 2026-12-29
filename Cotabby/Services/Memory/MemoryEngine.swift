@@ -449,20 +449,25 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// Applies a change to the settings and saves them, then does what the change requires: purge
     /// what privacy now excludes, or re-index when passages are cut differently. Refused while the
     /// saved settings are unreadable: saving would replace never-remember lists nobody has seen.
+    ///
+    /// Saved before they are applied. When the save fails (a full disk), nothing has changed, here
+    /// or on disk: a never-remember entry never looks applied while its messages are still there,
+    /// and trying again is still a change, so it still purges.
     func updateConfiguration(_ change: (inout MemoryConfiguration) -> Void) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
         guard !settingsUnreadable else { throw SettingsError.unreadable }
-        configurationLock.lock()
-        let before = configurationValue
-        change(&configurationValue)
-        let after = configurationValue
-        configurationLock.unlock()
+        // `writeLock` is held, and nothing writes the settings without it: they cannot change
+        // between this read and the assignment below.
+        let before = configuration
+        var after = before
+        change(&after)
+        try Self.saveConfiguration(after, to: paths.configuration, vault: store.vault)
+        configurationLock.withLock { configurationValue = after }
         // Results found under the old settings (a source now off, a conversation now excluded)
         // are stale from here on, and again once the purge below is done.
         bumpDataGeneration()
         defer { bumpDataGeneration() }
-        try Self.saveConfiguration(after, to: paths.configuration, vault: store.vault)
         if after.privacy != before.privacy {
             try purgeForPrivacy()
         }
