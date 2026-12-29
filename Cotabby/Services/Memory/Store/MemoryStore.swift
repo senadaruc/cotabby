@@ -57,6 +57,9 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// engine can mark earlier search results stale before the change lands. Set once by the
     /// engine before the store is shared.
     var willRemove: (@Sendable () -> Void)?
+    /// Called (under the store's lock) with how many rows `unindexedMessages` just set aside because
+    /// they do not decrypt, for the engine's log. Set once, like `willRemove`.
+    var didSetAsideUnreadable: (@Sendable (Int) -> Void)?
     /// Decrypted (conversation id, title) per (source, conv_key): small, and read on every search.
     private var conversationNames: [String: (id: String, title: String)] = [:]
     /// Whether rows may still carry an unkeyed record id from earlier builds (`legacyRecordID`):
@@ -96,6 +99,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     );
     CREATE INDEX IF NOT EXISTS messages_conversation ON messages(source, conv_key, timestamp);
     CREATE INDEX IF NOT EXISTS messages_unindexed ON messages(source, indexed);
+    -- Holds only the set-aside rows (normally none), so counting and retrying them reads no others.
+    CREATE INDEX IF NOT EXISTS messages_set_aside ON messages(indexed) WHERE indexed = 2;
     CREATE TABLE IF NOT EXISTS conversations (
         source TEXT NOT NULL,
         conv_key TEXT NOT NULL,
@@ -744,7 +749,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                 unreadable.append(recordID)
             }
         }
-        try setAside(recordIDs: unreadable)  // The lock is recursive.
+        let marked = try setAside(recordIDs: unreadable)  // The lock is recursive.
+        if marked > 0 { didSetAsideUnreadable?(marked) }
         return messages
     }
 
@@ -757,14 +763,16 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         try count(sources: sources, indexed: 2)
     }
 
-    private func count(sources: [String], indexed: Int64) throws -> Int {
+    /// `indexed` goes into the SQL as a literal: SQLite uses the partial index `messages_set_aside`
+    /// only when it can see the value.
+    private func count(sources: [String], indexed: Int) throws -> Int {
         guard !sources.isEmpty else { return 0 }
         lock.lock()
         defer { lock.unlock() }
         let placeholders = sources.map { _ in "?" }.joined(separator: ",")
         return Int(try database.rows(
-            "SELECT COUNT(*) AS n FROM messages WHERE indexed = ? AND source IN (\(placeholders))",
-            [.integer(indexed)] + sources.map { .text($0) }
+            "SELECT COUNT(*) AS n FROM messages WHERE indexed = \(indexed) AND source IN (\(placeholders))",
+            sources.map { .text($0) }
         ).first?["n"]?.int ?? 0)
     }
 

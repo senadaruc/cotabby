@@ -106,6 +106,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// waiting for the model waits for at most one call).
     static let messagesPerStep = 32
     static let passagesPerCall = 8
+    /// Embedded after a message fails by itself, to tell a bad message from a failing model: a text
+    /// any working model manages.
+    static let probeText = "Hello, how are you?"
     /// How often a running engine removes what has passed the retention limit since it started.
     static let retentionPurgeInterval: TimeInterval = 6 * 3600
 
@@ -131,6 +134,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         statusValue.modelName = modelURL.deletingPathExtension().lastPathComponent
         // Set before the engine is shared: the store calls it before it removes or replaces rows.
         store.willRemove = { [weak self] in self?.bumpDataGeneration() }
+        store.didSetAsideUnreadable = { [weak self] count in
+            self?.log("set aside \(count) stored messages that could not be decrypted")
+        }
         let migration = store.openingMigration
         if !migration.rereadSources.isEmpty {
             log("record ids are keyed now: \(migration.legacyRecords) stored messages keep their rows and are renamed "
@@ -473,8 +479,13 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// retention limit) from the store and, by record id, from the index. The caller holds `writeLock`.
     private func purgeForPrivacy() throws {
         let privacy = configuration.privacy
+        try purge(excludedConversations: privacy.excludedConversations, excludedParticipants: privacy.excludedParticipants)
+    }
+
+    /// Removes the given exclusions and whatever is past the retention limit. The caller holds `writeLock`.
+    private func purge(excludedConversations: [String], excludedParticipants: [String]) throws {
         let removed = try store.purge(
-            excludedConversations: privacy.excludedConversations, excludedParticipants: privacy.excludedParticipants,
+            excludedConversations: excludedConversations, excludedParticipants: excludedParticipants,
             olderThan: retentionCutoff(configuration)?.timeIntervalSince1970,
             keepingAllOf: MemorySourceCatalog.sourcesKeepingAllDates
         )
@@ -489,13 +500,15 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         log("purged \(removed.count) messages for privacy settings")
     }
 
-    /// The indexing loop's own purge, so an app that runs for weeks still forgets on time.
+    /// The indexing loop's own purge, so an app that runs for weeks still forgets on time. Only
+    /// retention: exclusions are enforced as messages arrive and when the settings change, and
+    /// looking for them again would decrypt every conversation id under the store's lock.
     private func purgeExpired() {
         writeLock.lock()
         defer { writeLock.unlock() }
         guard !isStopped, configuration.privacy.retentionDays > 0 else { return }
         do {
-            try purgeForPrivacy()
+            try purge(excludedConversations: [], excludedParticipants: [])
         } catch {
             log("retention purge failed: \(error.localizedDescription)")
         }
@@ -549,10 +562,12 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             case .run:
                 if embeddedThisRun == 0 { runStarted = Date() }
                 var embedded = 0
+                var failed = false
                 do {
                     embedded = try await indexStep(sources: sources, pending: pending)
                 } catch {
                     log("indexing step failed: \(error.localizedDescription)")
+                    failed = true
                 }
                 embeddedThisRun += embedded
                 let elapsed = Date().timeIntervalSince(runStarted)
@@ -569,9 +584,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                     status.databaseBytes = self.databaseBytes()
                     status.activity = remaining > 0 ? "Indexing: \(remaining) messages to go" : "Up to date"
                 }
-                if embedded == 0, remaining >= pending {
-                    // Nothing moved (the step failed, or found nothing it could do): the next one
-                    // would find the same, so never go straight round again.
+                if failed || (embedded == 0 && remaining >= pending) {
+                    // The step failed, or nothing moved: the next one would likely find the same,
+                    // so never go straight round again.
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                 } else {
                     await Task.yield()
@@ -594,7 +609,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     ///
     /// When a call fails for another reason than cancellation, its messages are embedded one at a
     /// time from there, and one that fails by itself is set aside: a single bad message must not
-    /// keep the step, and everything older, from ever being indexed.
+    /// keep the step, and everything older, from ever being indexed. Only if the model still
+    /// embeds `probeText`, though: after a GPU failure every call can fail, and without that check
+    /// the whole backlog would be set aside. Then the step throws and its messages stay pending.
     private func indexStep(sources: [String], pending: Int) async throws -> Int {
         let messages = try store.unindexedMessages(sources: sources, limit: Self.messagesPerStep)
         guard !messages.isEmpty else { return 0 }
@@ -638,7 +655,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                     aloneThrough = slice.last?.message ?? message
                     continue
                 }
-                // Failed with no other message in the call: this one is why.
+                // Failed with no other message in the call: this one is why, unless the model itself
+                // is failing. Asked for each message, so none is ever set aside in doubt.
+                _ = try embedding.embedPassages([Self.probeText])
                 let failed = messages[message]
                 try store.setAside(recordIDs: [failed.recordID], textTags: [failed.recordID: failed.textTag])
                 log("could not index \(failed.recordID), set aside: \(error.localizedDescription)")

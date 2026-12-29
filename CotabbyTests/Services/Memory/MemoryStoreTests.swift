@@ -161,9 +161,28 @@ final class MemoryStoreTests: XCTestCase {
         let other = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
         try other.run("UPDATE messages SET text = ? WHERE record_id = ?",
                       [.blob(Data("garbage".utf8)), .text(store.recordID(source: "chat", sourceMessageID: "bad"))])
+        let reported = expectation(description: "reported for the log")
+        store.didSetAsideUnreadable = { count in
+            XCTAssertEqual(count, 1)
+            reported.fulfill()
+        }
         XCTAssertEqual(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.text), ["a good message"])
+        wait(for: [reported], timeout: 0)
         XCTAssertEqual(try store.unindexedCount(sources: ["chat"]), 1)
         XCTAssertEqual(try store.setAsideCount(sources: ["chat"]), 1)
+    }
+
+    /// Retrying at launch reads the set-aside rows only, not the whole table.
+    func test_retryingSetAsideMessagesUsesItsOwnIndex() throws {
+        _ = try makeStore()
+        let database = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
+        for statement in ["UPDATE messages SET indexed = 0 WHERE indexed = 2",
+                          "SELECT COUNT(*) FROM messages WHERE indexed = 2 AND source IN ('chat')"] {
+            let plan = try database.rows("EXPLAIN QUERY PLAN " + statement).compactMap { $0["detail"]?.string }.joined()
+            XCTAssertTrue(plan.contains("INDEX messages_set_aside") || plan.contains("INDEX messages_unindexed (source=? AND indexed=?)"),
+                          plan)
+            XCTAssertFalse(plan.contains("SCAN"), plan)
+        }
     }
 
     /// A later read can move a message to another conversation (a corrected mail audience) or

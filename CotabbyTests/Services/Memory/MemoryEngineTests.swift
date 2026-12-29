@@ -213,6 +213,32 @@ final class MemoryEngineTests: XCTestCase {
         try await waitUntil("tried again") { next.status.passages == 41 && next.status.setAsideMessages == 0 }
     }
 
+    /// A model that fails whatever the text (a lost GPU) blames no message: all stay pending, and
+    /// the loop waits instead of running through the backlog.
+    func test_aModelThatFailsForEveryTextSetsNothingAsideAndWaits() async throws {
+        let embedder = FakeEmbedder(failingOn: nil, failsAlways: true)
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: embedder)
+        try engine.ingest(source: "whatsapp", records: (0..<40).map { record("c1", "ordinary message \($0)") }, cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("tried") { embedder.failures > 0 && engine.status.pendingMessages == 40 }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertEqual(embedder.failures, 3, "the shared call, one message alone, the probe, then the wait")
+        XCTAssertEqual(engine.status.setAsideMessages, 0)
+        XCTAssertEqual(engine.sources().first { $0.id == "whatsapp" }?.stats.pending, 40)
+    }
+
+    /// A whole step of messages that are each really bad is still set aside, and what is older is reached.
+    func test_aStepOfOnlyBadMessagesIsSetAside() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder(failingOn: "poison"))
+        let bad = MemoryEngine.messagesPerStep
+        try engine.ingest(source: "whatsapp", records: [record("c1", "a good message", at: Date().addingTimeInterval(-60))]
+            + (0..<bad).map { record("c1", "poison \($0)") }, cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("set aside") { engine.status.setAsideMessages == bad && engine.status.passages == 1 }
+    }
+
     /// A long message that fails in a later call leaves none of its passages behind, and the
     /// message sharing that call is kept.
     func test_aLongMessageThatFailsPartWayIsSetAsideWhole() async throws {
@@ -549,15 +575,18 @@ final class MemoryEngineTests: XCTestCase {
 }
 
 /// An embedding model without a model: every text gets the same vector, except that a call
-/// containing `failingOn` throws, as llama.cpp does for a batch it cannot decode.
+/// containing `failingOn` throws, as llama.cpp does for a batch it cannot decode, or every call
+/// does (`failsAlways`), as after a GPU failure.
 private final class FakeEmbedder: PassageEmbedding, @unchecked Sendable {
     private let failingOn: String?
+    private let failsAlways: Bool
     private let error: EmbeddingCore.EmbeddingError
     private let lock = NSLock()
     private var failureCount = 0
 
-    init(failingOn: String? = nil, error: EmbeddingCore.EmbeddingError = .failed) {
+    init(failingOn: String? = nil, error: EmbeddingCore.EmbeddingError = .failed, failsAlways: Bool = false) {
         self.failingOn = failingOn
+        self.failsAlways = failsAlways
         self.error = error
     }
 
@@ -569,7 +598,7 @@ private final class FakeEmbedder: PassageEmbedding, @unchecked Sendable {
     func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
 
     func embedPassages(_ texts: [String]) throws -> [[Float]] {
-        if let failingOn, texts.contains(where: { $0.contains(failingOn) }) {
+        if failsAlways || texts.contains(where: { text in failingOn.map { text.contains($0) } ?? false }) {
             lock.withLock { failureCount += 1 }
             throw error
         }
