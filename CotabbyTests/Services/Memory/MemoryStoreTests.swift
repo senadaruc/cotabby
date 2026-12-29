@@ -34,6 +34,19 @@ final class MemoryStoreTests: XCTestCase {
         )
     }
 
+    /// Every vector of `model`, read page by page as the engine's load does.
+    private func allVectors(_ store: MemoryStore, model: String, pageSize: Int = 2) throws -> [MemoryStore.StoredVector] {
+        var found: [MemoryStore.StoredVector] = []
+        var next: Int64? = 0
+        while let rowID = next {
+            let page = try store.vectorPage(model: model, after: rowID, limit: pageSize)
+            XCTAssertLessThanOrEqual(page.vectors.count, pageSize)
+            found += page.vectors
+            next = page.nextRowID
+        }
+        return found
+    }
+
     // MARK: - On-disk format
 
     /// Known-answer values sealed and tagged with the key bytes 0..<32 (AES-256-GCM and HMAC-SHA256
@@ -105,7 +118,7 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertEqual(try store.upsert(source: "chat", records: [record("c1", "original text here", id: "m1")]).changed, 0)
         XCTAssertEqual(try store.upsert(source: "chat", records: [record("c1", "edited text here", id: "m1")]).replacedRecordIDs.count, 1)
         XCTAssertEqual(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.text), ["edited text here"])
-        XCTAssertTrue(try store.vectors(model: "m").isEmpty, "an edited message loses its old vector")
+        XCTAssertTrue(try allVectors(store, model: "m").isEmpty, "an edited message loses its old vector")
     }
 
     /// A message edited, moved or deleted while it was being embedded keeps its new state: the old
@@ -127,7 +140,7 @@ final class MemoryStoreTests: XCTestCase {
         try store.deleteSource("chat")
         XCTAssertTrue(try store.saveIndexEntries(snapshot.map { ($0, [("p-" + $0.recordID, vector)]) }, model: "m").isEmpty,
                       "a deleted message gets no vectors back")
-        XCTAssertTrue(try store.vectors(model: "m").isEmpty)
+        XCTAssertTrue(try allVectors(store, model: "m").isEmpty)
     }
 
     /// A set-aside message is neither pending nor read for indexing, until it is retried, edited,
@@ -242,9 +255,36 @@ final class MemoryStoreTests: XCTestCase {
         let message = try XCTUnwrap(try store.unindexedMessages(sources: ["chat"], limit: 1).first)
         let vector = HalfPrecision.encode([0.25, -0.5, 1, 0])
         try store.saveIndexEntries([(message, [("p1", vector)])], model: "old-model")
-        XCTAssertEqual(try store.vectors(model: "old-model").first?.vector, vector)
+        XCTAssertEqual(try allVectors(store, model: "old-model").first?.vector, vector)
         XCTAssertEqual(try store.invalidateVectors(notMadeBy: "new-model"), 1)
-        XCTAssertTrue(try store.vectors(model: "old-model").isEmpty)
+        XCTAssertTrue(try allVectors(store, model: "old-model").isEmpty)
+    }
+
+    /// Pages cover every vector exactly once, whether or not the last one is full, past gaps in the
+    /// row ids and past a row that does not decrypt; another model's vectors are left out.
+    func test_vectorPagesReturnEveryVectorOnce() throws {
+        let store = try makeStore()
+        try store.upsert(source: "chat", records: (0..<12).map { record("c1", "message number \($0)", id: "m\($0)") })
+        let messages = try store.unindexedMessages(sources: ["chat"], limit: 20).sorted { $0.text < $1.text }
+        func vector(_ number: Int) -> [UInt16] { HalfPrecision.encode([Float(number), 1, 0, 0]) }
+        for (number, message) in messages.enumerated() {
+            try store.saveIndexEntries([(message, [(message.recordID, vector(number))])], model: number == 8 ? "other" : "m")
+        }
+        try store.upsert(source: "chat", records: [record("c1", "edited", id: "m3")])
+        XCTAssertEqual(try store.vectorCount(), 11)
+        let edited = store.recordID(source: "chat", sourceMessageID: "m3")
+        let expected = Dictionary(uniqueKeysWithValues: messages.enumerated().filter { $0.offset != 8 && $0.element.recordID != edited }
+            .map { ($0.element.recordID, vector($0.offset)) })
+        for pageSize in [1, 3, 5, 10, 100] {
+            let found = try allVectors(store, model: "m", pageSize: pageSize)
+            XCTAssertEqual(found.count, 10, "page size \(pageSize)")
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: found.map { ($0.passageID, $0.vector) }), expected, "page size \(pageSize)")
+        }
+
+        let other = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
+        try other.run("UPDATE vectors SET vector = ? WHERE record_id = ?", [.blob(Data("garbage".utf8)), .text(messages[0].recordID)])
+        XCTAssertEqual(try allVectors(store, model: "m", pageSize: 1).count, 9, "a page with nothing readable is not the end")
+        XCTAssertEqual(try store.vectorPage(model: "m", after: 0, limit: 100).unreadable, 1)
     }
 
     func test_purgeRemovesExcludedPeopleAndExpiredMessages() throws {

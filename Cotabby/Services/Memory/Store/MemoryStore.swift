@@ -799,22 +799,56 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         ).first?["n"]?.int ?? 0)
     }
 
-    /// Every vector made by `model`, decrypted, for loading the in-memory index.
-    func vectors(model: String) throws -> [StoredVector] {
+    /// How many vectors are stored, whatever their model. Without a condition SQLite counts an index;
+    /// asking for one model would read the whole table, a gigabyte on a large store.
+    func vectorCount() throws -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return try database.rows(
-            "SELECT passage_id, record_id, source, conv_key, timestamp, vector FROM vectors WHERE model = ?", [.text(model)]
-        ).compactMap(storedVector)
+        return Int(try database.rows("SELECT COUNT(*) AS n FROM vectors").first?["n"]?.int ?? 0)
     }
 
-    private func storedVector(_ row: [String: MemoryDatabase.Value]) -> StoredVector? {
-        guard let passageID = row["passage_id"]?.string, let recordID = row["record_id"]?.string,
-              let source = row["source"]?.string, let convKey = row["conv_key"]?.string,
-              let sealed = row["vector"]?.data, let bytes = try? vault.openData(sealed) else { return nil }
+    /// Some of a model's vectors, in the order they were stored.
+    struct VectorPage: Sendable {
+        let vectors: [StoredVector]
+        /// Rows of this page that do not decrypt, and so are missing from `vectors`.
+        let unreadable: Int
+        /// Where the next page starts; nil when this one reached the end.
+        let nextRowID: Int64?
+    }
+
+    /// Vectors read per page: about 4 MB of them at 1024 dimensions.
+    static let vectorsPerPage = 2000
+
+    /// The vectors made by `model` stored after `rowID` (0 for the first page), decrypted, for
+    /// loading the in-memory index. By page so a load holds one page, not the whole table, and so
+    /// the lock is free between pages for whatever else needs the store. Keyed by row id rather than
+    /// an offset: each page starts where the last ended without reading what came before.
+    func vectorPage(model: String, after rowID: Int64, limit: Int = vectorsPerPage) throws -> VectorPage {
+        lock.lock()
+        defer { lock.unlock() }
+        var vectors: [StoredVector] = []
+        var read = 0
+        var lastRowID = rowID
+        try database.forEachRow(
+            "SELECT \(Self.vectorColumns), rowid FROM vectors WHERE model = ? AND rowid > ? ORDER BY rowid LIMIT ?",
+            [.text(model), .integer(rowID), .integer(Int64(limit))]
+        ) { row in
+            read += 1
+            lastRowID = row[6].int ?? lastRowID
+            if let vector = storedVector(row) { vectors.append(vector) }
+        }
+        return VectorPage(vectors: vectors, unreadable: read - vectors.count, nextRowID: read < limit ? nil : lastRowID)
+    }
+
+    /// The columns `storedVector` reads, in its order.
+    private static let vectorColumns = "passage_id, record_id, source, conv_key, timestamp, vector"
+
+    private func storedVector(_ row: MemoryDatabase.Row) -> StoredVector? {
+        guard let passageID = row[0].string, let recordID = row[1].string, let source = row[2].string,
+              let convKey = row[3].string, let sealed = row[5].data, let bytes = try? vault.openData(sealed) else { return nil }
         let vector = bytes.withUnsafeBytes { Array($0.bindMemory(to: UInt16.self)) }
         return StoredVector(passageID: passageID, recordID: recordID, source: source, conversationKey: convKey,
-                            timestamp: row["timestamp"]?.double ?? 0, vector: vector)
+                            timestamp: row[4].double ?? 0, vector: vector)
     }
 
     /// The vectors of the given messages made by `model`, for adding renamed rows to the index.
@@ -826,11 +860,12 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         for start in stride(from: 0, to: recordIDs.count, by: 500) {
             let batch = Array(recordIDs[start..<min(start + 500, recordIDs.count)])
             let placeholders = batch.map { _ in "?" }.joined(separator: ",")
-            found += try database.rows(
-                "SELECT passage_id, record_id, source, conv_key, timestamp, vector FROM vectors "
-                    + "WHERE model = ? AND record_id IN (\(placeholders))",
+            try database.forEachRow(
+                "SELECT \(Self.vectorColumns) FROM vectors WHERE model = ? AND record_id IN (\(placeholders))",
                 [.text(model)] + batch.map { .text($0) }
-            ).compactMap(storedVector)
+            ) { row in
+                if let vector = storedVector(row) { found.append(vector) }
+            }
         }
         return found
     }

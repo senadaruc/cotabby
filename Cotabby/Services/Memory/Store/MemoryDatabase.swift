@@ -114,6 +114,28 @@ nonisolated final class MemoryDatabase {
         }
     }
 
+    /// The row a statement is on, during `forEachRow`: columns are read by position, as asked for.
+    /// Good only inside the closure it is handed to, since SQLite reuses it for the next row.
+    struct Row {
+        fileprivate let database: MemoryDatabase
+        fileprivate let statement: OpaquePointer?
+
+        subscript(_ column: Int) -> Value { database.value(statement, Int32(column)) }
+    }
+
+    /// Runs `sql` and hands each row to `body` as SQLite reaches it. For results too large to hold
+    /// at once: `rows` builds a dictionary per row and keeps them all until the last one is read.
+    func forEachRow(_ sql: String, _ parameters: [Value] = [], _ body: (Row) throws -> Void) throws {
+        try withStatement(sql, parameters) { statement in
+            while true {
+                let step = sqlite3_step(statement)
+                if step == SQLITE_DONE { return }
+                guard step == SQLITE_ROW else { throw lastError() }
+                try body(Row(database: self, statement: statement))
+            }
+        }
+    }
+
     /// Runs `body` in one transaction, rolled back if it throws.
     func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")

@@ -157,7 +157,7 @@ final class MemoryEngineTests: XCTestCase {
     func test_theVectorIndexRemovesRowsAndKeepsTheOthersIntact() {
         let index = FlatVectorIndex(dimensions: 0)
         func unit(_ axis: Int) -> [UInt16] { HalfPrecision.encode((0..<4).map { $0 == axis ? 1 : 0 }) }
-        index.replaceAll((0..<4).map {
+        index.upsert((0..<4).map {
             MemoryStore.StoredVector(passageID: "p\($0)", recordID: "r\($0)", source: "chat", conversationKey: "c",
                                      timestamp: Double($0), vector: unit($0))
         })
@@ -165,12 +165,12 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertEqual(index.count, 3)
         for axis in [0, 2, 3] {
             let query: [Float] = (0..<4).map { $0 == axis ? 1 : 0 }
-            let best = index.search(query, limit: 1, where: { _ in true }).first
+            let best = index.search(query, limit: 1, filter: .sources(["chat"])).first
             XCTAssertEqual(best?.entry.recordID, "r\(axis)")
             XCTAssertEqual(best?.score ?? 0, 1, accuracy: 0.001)
         }
         index.remove(recordIDs: ["r0", "r3"])
-        XCTAssertEqual(index.search([0, 0, 1, 0], limit: 5, where: { _ in true }).map(\.entry.recordID), ["r2"])
+        XCTAssertEqual(index.search([0, 0, 1, 0], limit: 5, filter: .sources(["chat"])).map(\.entry.recordID), ["r2"])
     }
 
     /// An indexing step stopped between native calls saves only the messages embedded whole.
@@ -325,6 +325,97 @@ final class MemoryEngineTests: XCTestCase {
         try await waitUntil("indexed") { engine.status.passages == 2 }
         try engine.updateConfiguration { $0.privacy.excludedConversations = ["c1"] }
         XCTAssertEqual(engine.status.passages, 1)
+    }
+
+    // MARK: - The index follows the store
+
+    /// Waits until every message of the engine is in the index and the loop is at rest.
+    private func waitUntilIndexed(_ engine: MemoryEngine, passages: Int) async throws {
+        try await waitUntil("indexed") { engine.status.passages == passages && !engine.status.isIndexing }
+    }
+
+    /// Forgetting one source takes only its passages: another source is still found by meaning,
+    /// without a restart.
+    func test_forgettingASourceKeepsTheOthersSearchableByVector() async throws {
+        let engine = try makeEngine(sources: ["whatsapp", "outlook"], embedding: FakeEmbedder())
+        try engine.updateConfiguration { $0.index.vectorWeight = 0.7 }
+        try engine.ingest(source: "whatsapp", records: [record("c1", "first chat"), record("c1", "second chat")], cursor: nil)
+        try engine.ingest(source: "outlook", records: [record("t1", "the quarterly budget")], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntilIndexed(engine, passages: 3)
+        try engine.forget(source: "whatsapp")
+        XCTAssertEqual(engine.status.passages, 1)
+        XCTAssertEqual(engine.status.vectorBytes, 4 * 2)
+        var everything = MemoryEngine.Scope()
+        everything.global = true
+        let hits = engine.search(query: "unrelated words", scope: everything).hits
+        XCTAssertEqual(hits.map(\.text), ["the quarterly budget"])
+        XCTAssertEqual(hits.map(\.via), ["vector"])
+    }
+
+    /// The vector side keeps each search's scope: a suggestion's one conversation, an answer's
+    /// sources and current conversation without the question.
+    func test_vectorHitsStayInScope() async throws {
+        let engine = try makeEngine(sources: ["whatsapp", "outlook"], embedding: FakeEmbedder())
+        try engine.updateConfiguration { $0.index.vectorWeight = 1 }
+        try engine.ingest(source: "whatsapp", records: [
+            record("c1", "from the first chat", title: "One"), record("c2", "from the second chat", sender: "Can", title: "Two")
+        ], cursor: nil)
+        try engine.ingest(source: "outlook", records: [record("t1", "from the mail", sender: "Priya")], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntilIndexed(engine, passages: 3)
+        XCTAssertEqual(engine.search(query: "anything", scope: scope("One", ["whatsapp"])).hits.map(\.text), ["from the first chat"])
+        let answer = engine.answerSearch(question: "anything", sources: ["outlook"], currentConversation: ("whatsapp", "c2"),
+                                         excludingRecordIDs: [])
+        XCTAssertEqual(Set(answer.hits.map(\.text)), ["from the mail", "from the second chat"])
+        let question = try XCTUnwrap(engine.latestMessages(source: "whatsapp", conversationID: "c2", limit: 1).first?.recordID)
+        let withoutQuestion = engine.answerSearch(question: "anything", sources: ["outlook"],
+                                                  currentConversation: ("whatsapp", "c2"), excludingRecordIDs: [question])
+        XCTAssertEqual(withoutQuestion.hits.map(\.text), ["from the mail"])
+    }
+
+    /// Another folder, a rebuild and "Delete All" edit the running index; a rebuild fills it again.
+    func test_theIndexIsEditedInPlaceWhenTheStoreIsReset() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        try engine.updateConfiguration { $0.sources["documents"] = MemorySourceSettings(enabled: true, options: ["folder": "/notes/a"]) }
+        try engine.ingest(source: "documents", records: [record("plan.md", "the plan for the pilot")], cursor: nil)
+        try engine.ingest(source: "whatsapp", records: [record("c1", "a chat message")], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntilIndexed(engine, passages: 2)
+        try engine.updateConfiguration { $0.sources["documents"]?.options["folder"] = "/notes/b" }
+        XCTAssertEqual(engine.status.passages, 1)
+        try engine.rebuildIndex()
+        try await waitUntilIndexed(engine, passages: 1)
+        try engine.deleteEverything()
+        XCTAssertEqual(engine.status.passages, 0)
+        XCTAssertEqual(engine.status.vectorBytes, 0)
+    }
+
+    /// The next launch loads what the last one indexed, without embedding anything again.
+    func test_startLoadsTheStoredVectors() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        try engine.ingest(source: "whatsapp", records: (0..<5).map { record("c1", "message \($0)") }, cursor: nil)
+        try engine.start()
+        try await waitUntilIndexed(engine, passages: 5)
+        engine.stop()
+        let next = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder(failsAlways: true))
+        try next.start()
+        defer { next.stop() }
+        XCTAssertEqual(next.status.passages, 5, "loaded by the time start returns")
+        XCTAssertEqual(next.status.dimensions, 4)
+    }
+
+    /// Vectors that cannot be read fail the start, instead of a memory that silently finds nothing.
+    func test_startThrowsWhenTheVectorsCannotBeRead() throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        // A renamed column fails the page read only; the statements before it do not use this one.
+        let other = try MemoryDatabase(path: engine.paths.store.path)
+        try other.run("ALTER TABLE vectors RENAME COLUMN vector TO broken")
+        XCTAssertThrowsError(try engine.start())
+        engine.stop()
     }
 
     // MARK: - Scope rule

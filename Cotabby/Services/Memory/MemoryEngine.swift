@@ -190,8 +190,10 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         // was costs a single failed call.
         let retried = try store.retrySetAside()
         if retried > 0 { log("trying \(retried) messages again that could not be indexed before") }
-        try writeLock.withLock { try purgeForPrivacy() }
-        reloadIndex()
+        try writeLock.withLock {
+            try purgeForPrivacy()
+            try loadIndex()
+        }
         indexingTask?.cancel()
         indexingTask = Task.detached(priority: .utility) { [weak self] in
             await self?.indexingLoop()
@@ -219,14 +221,46 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         return stopped
     }
 
-    private func reloadIndex() {
-        let vectors = (try? store.vectors(model: modelIdentifier)) ?? []
-        index.replaceAll(vectors)
+    /// Fills the empty index from the store, a page at a time, so loading never needs a second copy
+    /// of it. Only at start: from then on every change to the store edits the index in place. Throws
+    /// rather than leave messages the store marks indexed out of every search by meaning.
+    ///
+    /// The caller holds `writeLock` for the whole load: between two pages the store's lock is free,
+    /// and a removal there could take a message whose vector is already on its way into the index.
+    private func loadIndex() throws {
+        index.removeAll()
+        do {
+            index.reserveCapacity(try store.vectorCount())
+            var unreadable = 0
+            var next: Int64? = 0
+            while let rowID = next {
+                let page = try store.vectorPage(model: modelIdentifier, after: rowID)
+                index.upsert(page.vectors)
+                unreadable += page.unreadable
+                next = page.nextRowID
+            }
+            if unreadable > 0 { log("\(unreadable) stored vectors could not be decrypted and are not searched") }
+        } catch {
+            index.removeAll()
+            CotabbyLogger.app.error("Memory: loading the index failed: \(error.localizedDescription)",
+                                    metadata: ["category": .string("memory")])
+            throw error
+        }
+        refreshIndexStatus()
+    }
+
+    /// Reports what the index and the store hold now. Read before `updateStatus`, which must not
+    /// wait for the index's lock (a search can hold it for a while) with the status lock taken.
+    private func refreshIndexStatus() {
+        let passages = index.count
+        let vectorBytes = index.byteSize
+        let dimensions = index.dimensions
+        let databaseBytes = databaseBytes()
         updateStatus { status in
-            status.passages = self.index.count
-            status.vectorBytes = self.index.byteSize
-            status.dimensions = self.index.dimensions
-            status.databaseBytes = self.databaseBytes()
+            status.passages = passages
+            status.vectorBytes = vectorBytes
+            status.dimensions = dimensions
+            status.databaseBytes = databaseBytes
         }
     }
 
@@ -271,12 +305,14 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             let old = before.sources[id]?.options[Self.folderOption] ?? ""
             if !old.isEmpty, (settings.options[Self.folderOption] ?? "") != old {
                 try store.deleteSource(id)
-                reloadIndex()
+                index.remove(source: id)
+                refreshIndexStatus()
             }
         }
         if after.index.chunkSize != before.index.chunkSize || after.index.chunkOverlap != before.index.chunkOverlap {
             try store.resetIndex()
-            reloadIndex()
+            index.removeAll()
+            refreshIndexStatus()
         }
         wakeIndexing()
     }
@@ -344,14 +380,19 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         writeLock.lock()
         defer { writeLock.unlock() }
         try store.deleteSource(source)
-        reloadIndex()
+        index.remove(source: source)
+        refreshIndexStatus()
         bumpDataGeneration()
     }
 
-    /// Embeds every stored message again.
+    /// Embeds every stored message again. Under `writeLock`: an indexing step saved between the two
+    /// resets would keep its vectors in the store and lose them from the index until the next launch.
     func rebuildIndex() throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try store.resetIndex()
-        reloadIndex()
+        index.removeAll()
+        refreshIndexStatus()
         wakeIndexing()
     }
 
@@ -360,7 +401,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         writeLock.lock()
         defer { writeLock.unlock() }
         try store.deleteEverything()
-        reloadIndex()
+        index.removeAll()
+        refreshIndexStatus()
         bumpDataGeneration()
     }
 
@@ -478,10 +520,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         if !removed.isEmpty {
             bumpDataGeneration()
             index.remove(recordIDs: Set(removed))
-            updateStatus { status in
-                status.passages = self.index.count
-                status.vectorBytes = self.index.byteSize
-            }
+            refreshIndexStatus()
         }
         return removed.count
     }
@@ -503,11 +542,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         guard !removed.isEmpty else { return }
         index.remove(recordIDs: Set(removed))
         bumpDataGeneration()
-        updateStatus { status in
-            status.passages = self.index.count
-            status.vectorBytes = self.index.byteSize
-            status.databaseBytes = self.databaseBytes()
-        }
+        refreshIndexStatus()
         log("purged \(removed.count) messages for privacy settings")
     }
 
@@ -744,7 +779,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         if scope.global {
             let wanted = scope.sources.isEmpty ? enabled : enabled.intersection(scope.sources)
             let hits = hybrid(query: trimmed, task: .conversationContext, topK: topK,
-                              vectorFilter: { wanted.contains($0.source) },
+                              filter: .sources(wanted),
                               keyword: { try self.store.taggedKeywordSearch(query: trimmed, sources: Array(wanted), limit: topK * 3) })
             return result("global", nil, hits, started)
         }
@@ -788,11 +823,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         }
         let hits = hybrid(
             query: question, task: .answerQuestion, topK: topK,
-            vectorFilter: { entry in
-                !excludingRecordIDs.contains(entry.recordID)
-                    && (allowedSources.contains(entry.source)
-                        || (currentKey.map { $0.source == entry.source && $0.conversationKey == entry.conversationKey } ?? false))
-            },
+            filter: .sources(
+                allowedSources,
+                plus: currentKey.map { MemoryConversationReference(source: $0.source, conversationKey: $0.conversationKey) },
+                excludingRecordIDs: excludingRecordIDs
+            ),
             keyword: {
                 var ids = try self.store.taggedKeywordSearch(query: question, sources: Array(allowedSources), limit: topK * 3)
                 if let currentKey, enabled.contains(currentKey.source) {
@@ -853,10 +888,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private func scopedHybrid(
         query: String, conversations: [(source: String, conversationKey: String)], topK: Int
     ) -> [MemorySearchResult.Hit] {
-        let allowed = Set(conversations.map { $0.source + "\u{1f}" + $0.conversationKey })
-        return hybrid(
+        hybrid(
             query: query, task: .conversationContext, topK: topK,
-            vectorFilter: { allowed.contains($0.source + "\u{1f}" + $0.conversationKey) },
+            filter: .conversations(conversations.map {
+                MemoryConversationReference(source: $0.source, conversationKey: $0.conversationKey)
+            }),
             keyword: { try self.store.keywordSearch(query: query, conversations: conversations, limit: topK * 3).map(\.recordID) }
         )
     }
@@ -866,7 +902,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// `recencyBoost` (answers) lifts newer facts among similarly relevant ones.
     private func hybrid(
         query: String, task: EmbeddingCore.QueryTask, topK: Int,
-        vectorFilter: (FlatVectorIndex.Entry) -> Bool, keyword: () throws -> [String], recencyBoost: Bool = false
+        filter: MemorySearchFilter, keyword: () throws -> [String], recencyBoost: Bool = false
     ) -> [MemorySearchResult.Hit] {
         let weight = configuration.index.vectorWeight
         var vectorRanked: [String] = []
@@ -875,7 +911,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         if weight > 0, !index.isEmpty, let queryVector = try? embedding.embedQuery(query, task: task) {
             let milliseconds = Date().timeIntervalSince(embeddingStarted) * 1000
             updateStatus { $0.queryEmbeddingLatency.record(milliseconds) }
-            for (entry, score) in index.search(queryVector, limit: max(topK * 3, 12), where: vectorFilter) {
+            for (entry, score) in index.search(queryVector, limit: max(topK * 3, 12), filter: filter) {
                 if similarity[entry.recordID] == nil { vectorRanked.append(entry.recordID) }
                 similarity[entry.recordID] = max(similarity[entry.recordID] ?? -1, score)
             }
