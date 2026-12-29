@@ -14,6 +14,8 @@ final class MemoryControlModel: ObservableObject {
     @Published private(set) var configuration: MemoryConfiguration?
     @Published private(set) var sources: [MemorySource] = []
     @Published private(set) var lastError: String?
+    /// While true, no setting can be changed: the views and the caret menu disable their controls.
+    @Published private(set) var settingsUnreadable = false
     @Published private(set) var playgroundResult: MemorySearchResult?
     @Published private(set) var isSearching = false
     /// Recently active conversations of one source, for the Playground's picker.
@@ -74,6 +76,7 @@ final class MemoryControlModel: ObservableObject {
         guard let engine else {
             configuration = nil
             sources = []
+            settingsUnreadable = false
             return
         }
         let (configuration, sources) = await Task.detached(priority: .userInitiated) {
@@ -81,6 +84,7 @@ final class MemoryControlModel: ObservableObject {
         }.value
         if self.configuration != configuration { self.configuration = configuration }
         if self.sources != sources { self.sources = sources }
+        if settingsUnreadable != engine.settingsUnreadable { settingsUnreadable = engine.settingsUnreadable }
     }
 
     // MARK: - Actions
@@ -91,6 +95,15 @@ final class MemoryControlModel: ObservableObject {
                 self.historySync.refreshReadiness()
                 await self.sync(id)
             }
+        })
+    }
+
+    /// The user confirmed "Start with default settings" for settings that cannot be read.
+    func startWithDefaultSettings() {
+        perform({ try $0.replaceUnreadableSettings() }, then: {
+            await self.refresh()
+            self.historySync.refreshReadiness()
+            await self.sync()
         })
     }
 

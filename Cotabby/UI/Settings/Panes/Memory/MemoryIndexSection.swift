@@ -46,7 +46,7 @@ struct MemoryIndexSection: View {
                         if let draft { control.updateIndexSettings(draft) }
                         draft = nil
                     }
-                    .disabled(draft == nil || draft == saved)
+                    .disabled(control.settingsUnreadable || draft == nil || draft == saved)
                     .keyboardShortcut(.defaultAction)
                 }
             } header: {
@@ -73,7 +73,7 @@ struct MemoryIndexSection: View {
                         if let privacyDraft { control.updatePrivacy(privacyDraft) }
                         privacyDraft = nil
                     }
-                    .disabled(privacyDraft == nil || privacyDraft == savedPrivacy)
+                    .disabled(control.settingsUnreadable || privacyDraft == nil || privacyDraft == savedPrivacy)
                 }
                 Text("Memory stays on this Mac, encrypted in Cotabby's folder. It is never sent to an endpoint model.")
                     .font(.caption)

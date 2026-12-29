@@ -63,8 +63,8 @@ conversation and with the same people.
   mail reply gets no conversation memory yet: neither its subject nor its quoted text can say who
   it is for, so this waits for reading the compose window's To and Cc fields.
 - Everything stays on your Mac:
-  - Message contents, names and titles are encrypted in Cotabby's folder (timestamps, sources and
-    the settings file are not).
+  - Message contents, names, titles and memory's settings (never-remember lists included) are
+    encrypted in Cotabby's folder (timestamps and sources are not).
   - Embeddings are computed on-device with llama.cpp (Qwen3-Embedding-0.6B), downloaded once from
     Hugging Face.
   - Memory is never sent to a remote model endpoint.

@@ -16,6 +16,7 @@ struct MemoryPaneView: View {
     @ObservedObject var downloads: ModelDownloadManager
     @State private var confirmingReset = false
     @State private var confirmingDelete = false
+    @State private var confirmingDefaults = false
 
     init(controller: MemoryEngineController, control: MemoryControlModel) {
         self.controller = controller
@@ -73,12 +74,7 @@ struct MemoryPaneView: View {
                 }
                 engineActions
                 FullDiskAccessRow(historySync: control.historySync)
-                if controller.status.settingsUnreadable {
-                    Text("Memory's saved settings could not be read, so defaults are in use and nothing is removed " +
-                         "automatically. Changing a setting replaces the saved file.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                settingsWarnings
                 if let error = control.lastError {
                     Text(error)
                         .font(.caption)
@@ -93,6 +89,38 @@ struct MemoryPaneView: View {
             }
         } header: {
             Text("Memory")
+        }
+    }
+
+    @ViewBuilder
+    private var settingsWarnings: some View {
+        let status = controller.status
+        if status.settingsUnreadable {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Memory's saved settings, including the lists of people and conversations it must never remember, " +
+                     "cannot be read. Nothing new is remembered or removed, and settings cannot be changed." +
+                     (status.plainSettingsInUse ? " The older settings file is used in the meantime." : ""))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button("Start with Default Settings…", role: .destructive) { confirmingDefaults = true }
+            }
+            .confirmationDialog("Replace the unreadable settings?", isPresented: $confirmingDefaults) {
+                Button("Replace Settings", role: .destructive) { control.startWithDefaultSettings() }
+            } message: {
+                Text("The saved settings, including the never-remember lists of people and conversations, cannot be " +
+                     "read and will be replaced. " + (status.plainSettingsInUse
+                        ? "The values of the older settings file, its lists included, are used instead of defaults."
+                        : "Every source is switched off, the lists start empty and messages are kept forever until " +
+                            "you change that. Add your lists again before switching a source on.") +
+                     " The unreadable file is kept in the memory folder.")
+            }
+        }
+        if let leftover = status.plainSettingsLeftover {
+            Text(leftover == .notRemoved
+                ? "The old unencrypted settings file in the memory folder could not be removed."
+                : "An old unencrypted settings file in the memory folder cannot be read and was left there.")
+                .font(.caption)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -143,7 +171,7 @@ struct MemoryPaneView: View {
         .confirmationDialog("Delete everything memory stored?", isPresented: $confirmingDelete) {
             Button("Delete Stored Memory", role: .destructive) { controller.deleteMemoryData() }
         } message: {
-            Text("Your sources and settings stay; the stored messages and their index are deleted.")
+            Text("The stored messages and their index are deleted. The settings file is not touched.")
         }
     }
 

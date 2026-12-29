@@ -24,6 +24,7 @@ struct MemorySourcesSection: View {
                 Text("Sources")
                 Spacer()
                 Button("Sync All") { Task { await control.sync() } }
+                    .disabled(control.settingsUnreadable)
                     .buttonStyle(.borderless)
                     .controlSize(.small)
             }
@@ -46,6 +47,7 @@ struct MemorySourcesSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .disabled(control.settingsUnreadable)
 
             HStack(spacing: 6) {
                 let check = Self.check(for: source, historySync: historySync)
@@ -74,6 +76,7 @@ struct MemorySourcesSection: View {
                         .font(.caption)
                 }
                 .controlSize(.small)
+                .disabled(control.settingsUnreadable)
                 .help("Off by default. When on, answers can quote facts from any conversation of this source, " +
                       "shown with where they came from before you insert them.")
             }
@@ -85,7 +88,7 @@ struct MemorySourcesSection: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Sync Now") { Task { await control.sync(source.id) } }
-                        .disabled(!source.enabled || !Self.check(for: source, historySync: historySync).ok
+                        .disabled(control.settingsUnreadable || !source.enabled || !Self.check(for: source, historySync: historySync).ok
                                   || historySync.syncing.contains(source.id))
                     Button("Forget") { control.forget(source.id) }
                         .disabled(source.stats.messages == 0)
@@ -110,6 +113,7 @@ struct MemorySourcesSection: View {
                 Spacer()
                 Button("Choose…") { chooseFolder(for: source.id) }
                     .controlSize(.small)
+                    .disabled(control.settingsUnreadable)
             }
         case "full_disk_access":
             if historySync.readiness[source.id] == .needsFullDiskAccess {

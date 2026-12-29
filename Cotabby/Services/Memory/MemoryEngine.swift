@@ -31,6 +31,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         /// The plain settings file earlier builds wrote. Only the one-time migration in
         /// `loadConfiguration` reads it.
         var legacyConfiguration: URL { dataDirectory.appendingPathComponent("config.json") }
+        /// Where "Start with default settings" keeps a settings file that could not be read.
+        var unreadableConfiguration: URL { dataDirectory.appendingPathComponent("config.sealed.unreadable") }
+        var unreadableLegacyConfiguration: URL { dataDirectory.appendingPathComponent("config.json.unreadable") }
     }
 
     /// How `loadConfiguration` came by the settings it returned, for the engine's log and status.
@@ -42,9 +45,30 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         case migrated
         /// The plain file is in use but could not be sealed; it stays, and the next launch tries again.
         case migrationFailed
-        /// A settings file is there but cannot be opened or read. It is left as it is, and these are
-        /// stand-in defaults.
+        /// A settings file is there but cannot be opened or read, and there is no plain one to go by:
+        /// these are stand-in defaults.
         case unreadable
+        /// The sealed file cannot be opened; the older plain file can, and its values are in use.
+        case unreadableUsingPlain
+
+        /// Either way nothing is written, stored or purged until the user resolves it.
+        var isUnreadable: Bool { self == .unreadable || self == .unreadableUsingPlain }
+    }
+
+    struct LoadedConfiguration {
+        var configuration: MemoryConfiguration
+        var outcome: ConfigurationLoad
+        /// Set when a plain settings file is still on disk although the sealed one is in use.
+        var leftover: MemoryPlainSettingsLeftover?
+    }
+
+    enum SettingsError: LocalizedError, Equatable {
+        case unreadable
+
+        var errorDescription: String? {
+            "Memory's saved settings cannot be read, so they cannot be changed. " +
+                "Settings → Memory offers to start with default settings."
+        }
     }
 
     /// The scope of a suggestion's search.
@@ -88,6 +112,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     private let configurationLock = NSLock()
     private var configurationValue: MemoryConfiguration
+    /// Under `configurationLock`, written only with `writeLock` held too.
+    private var settingsUnreadableValue: Bool
 
     private let statusLock = NSLock()
     private var statusValue = MemoryEngineStatus()
@@ -156,11 +182,14 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         try FileManager.default.createDirectory(at: paths.dataDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         store = try MemoryStore(path: paths.store, vault: MemoryVault(rootKey: rootKey))
-        // After the store: opening it proved the key, so a settings file this vault cannot open is
-        // not a matter of the Keychain having handed out the wrong one.
+        // After the store, which refuses a wrong key when it already exists. A store made just now
+        // accepts whatever key the Keychain gave, so older sealed settings may not open with it.
         let loaded = Self.loadConfiguration(paths, vault: store.vault)
         configurationValue = loaded.configuration
-        statusValue.settingsUnreadable = loaded.outcome == .unreadable
+        settingsUnreadableValue = loaded.outcome.isUnreadable
+        statusValue.settingsUnreadable = loaded.outcome.isUnreadable
+        statusValue.plainSettingsInUse = loaded.outcome == .unreadableUsingPlain
+        statusValue.plainSettingsLeftover = loaded.leftover
         statusValue.modelBytes = size
         statusValue.modelName = modelURL.deletingPathExtension().lastPathComponent
         // Set before the engine is shared: the store calls it before it removes or replaces rows.
@@ -168,7 +197,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         store.didSetAsideUnreadable = { [weak self] count in
             self?.log("set aside \(count) stored messages that could not be decrypted")
         }
-        logConfigurationLoad(loaded.outcome)
+        logConfigurationLoad(loaded)
         let migration = store.openingMigration
         if !migration.rereadSources.isEmpty {
             log("record ids are keyed now: \(migration.legacyRecords) stored messages keep their rows and are renamed "
@@ -393,11 +422,20 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         return configurationValue
     }
 
+    /// Whether the saved settings cannot be read (`ConfigurationLoad.isUnreadable`).
+    var settingsUnreadable: Bool {
+        configurationLock.lock()
+        defer { configurationLock.unlock() }
+        return settingsUnreadableValue
+    }
+
     /// Applies a change to the settings and saves them, then does what the change requires: purge
-    /// what privacy now excludes, or re-index when passages are cut differently.
+    /// what privacy now excludes, or re-index when passages are cut differently. Refused while the
+    /// saved settings are unreadable: saving would replace never-remember lists nobody has seen.
     func updateConfiguration(_ change: (inout MemoryConfiguration) -> Void) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
+        guard !settingsUnreadable else { throw SettingsError.unreadable }
         configurationLock.lock()
         let before = configurationValue
         change(&configurationValue)
@@ -408,8 +446,6 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         bumpDataGeneration()
         defer { bumpDataGeneration() }
         try Self.saveConfiguration(after, to: paths.configuration, vault: store.vault)
-        // An explicit change is what may replace an unreadable file; it is readable again now.
-        updateStatus { $0.settingsUnreadable = false }
         if after.privacy != before.privacy {
             try purgeForPrivacy()
         }
@@ -436,51 +472,131 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// The option naming a source's folder (the Documents Folder source).
     static let folderOption = "folder"
 
+    /// "Start with default settings", the one way out of unreadable settings, taken only when the
+    /// user confirms it. The unreadable file is kept under another name. The older plain file's
+    /// values are carried over when it can be read, since that keeps the never-remember lists;
+    /// otherwise the defaults are saved with no retention limit, so nothing stored is removed.
+    func replaceUnreadableSettings() throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard settingsUnreadable else { return }
+        let files = FileManager.default
+        let sealed = paths.configuration
+        let plain = paths.legacyConfiguration
+        let carried = Self.plainConfiguration(plain)
+        let replacement = carried ?? Self.standInConfiguration
+        let hadSealed = files.fileExists(atPath: sealed.path)
+        if hadSealed {
+            // Linked, not moved: with no `config.sealed` at all, a crash here would make the next
+            // launch a fresh start, with the default retention limit.
+            let aside = paths.unreadableConfiguration
+            try? files.removeItem(at: aside)
+            try files.linkItem(at: sealed, to: aside)
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: aside.path)
+        }
+        try Self.saveConfiguration(replacement, to: sealed, vault: store.vault)
+        guard Self.sealedConfiguration(sealed, vault: store.vault) == replacement else {
+            throw MemoryVault.VaultError.malformed
+        }
+        var leftover: MemoryPlainSettingsLeftover?
+        if carried != nil {
+            leftover = Self.removePlainSettings(plain)
+        } else if files.fileExists(atPath: plain.path) {
+            // The damaged plain file was the unreadable one only if there was no sealed file.
+            if hadSealed || rename(plain.path, paths.unreadableLegacyConfiguration.path) != 0 {
+                leftover = .unreadable
+            }
+        }
+        bumpDataGeneration()
+        defer { bumpDataGeneration() }
+        configurationLock.lock()
+        configurationValue = replacement
+        settingsUnreadableValue = false
+        configurationLock.unlock()
+        updateStatus { status in
+            status.settingsUnreadable = false
+            status.plainSettingsInUse = false
+            status.plainSettingsLeftover = leftover
+        }
+        log("replaced the unreadable settings file at the user's request")
+        try purgeForPrivacy()
+        wakeIndexing()
+    }
+
     /// The one way the settings are read. A sealed file wins; without one, a plain file from an
     /// earlier build is migrated (sealed, read back, compared, and only then removed, so a crash at
     /// any point leaves at least one good copy). Never writes over a file it could not read.
-    static func loadConfiguration(_ paths: Paths, vault: MemoryVault) -> (configuration: MemoryConfiguration,
-                                                                          outcome: ConfigurationLoad) {
+    static func loadConfiguration(_ paths: Paths, vault: MemoryVault) -> LoadedConfiguration {
         let sealed = paths.configuration
         let plain = paths.legacyConfiguration
+        let hasPlain = FileManager.default.fileExists(atPath: plain.path)
         if FileManager.default.fileExists(atPath: sealed.path) {
             guard let configuration = sealedConfiguration(sealed, vault: vault) else {
-                return (standInConfiguration, .unreadable)
+                // The plain file stays: it is then the only copy of the lists anyone can read.
+                if let older = plainConfiguration(plain) {
+                    return LoadedConfiguration(configuration: older, outcome: .unreadableUsingPlain)
+                }
+                return LoadedConfiguration(configuration: standInConfiguration, outcome: .unreadable)
             }
             // Left over from a migration cut short before its last step. A plain file that does not
             // decode was never carried over, so it is not ours to remove.
-            if plainConfiguration(plain) != nil { try? FileManager.default.removeItem(at: plain) }
-            return (configuration, .sealed)
+            var leftover: MemoryPlainSettingsLeftover?
+            if hasPlain { leftover = plainConfiguration(plain) == nil ? .unreadable : removePlainSettings(plain) }
+            return LoadedConfiguration(configuration: configuration, outcome: .sealed, leftover: leftover)
         }
-        guard FileManager.default.fileExists(atPath: plain.path) else { return (MemoryConfiguration(), .fresh) }
-        guard let configuration = plainConfiguration(plain) else { return (standInConfiguration, .unreadable) }
+        guard hasPlain else { return LoadedConfiguration(configuration: MemoryConfiguration(), outcome: .fresh) }
+        guard let configuration = plainConfiguration(plain) else {
+            return LoadedConfiguration(configuration: standInConfiguration, outcome: .unreadable)
+        }
         do {
             try saveConfiguration(configuration, to: sealed, vault: vault)
-            // On the disk, not only in the cache, before the other copy goes.
-            let handle = try FileHandle(forUpdating: sealed)
-            defer { try? handle.close() }
-            try handle.synchronize()
             guard sealedConfiguration(sealed, vault: vault) == configuration else {
                 throw MemoryVault.VaultError.malformed
             }
-            try FileManager.default.removeItem(at: plain)
-            return (configuration, .migrated)
         } catch {
             // A sealed file that does not read back would win over the good plain one next time.
             if sealedConfiguration(sealed, vault: vault) != configuration {
                 try? FileManager.default.removeItem(at: sealed)
             }
-            return (configuration, .migrationFailed)
+            return LoadedConfiguration(configuration: configuration, outcome: .migrationFailed)
         }
+        return LoadedConfiguration(configuration: configuration, outcome: .migrated, leftover: removePlainSettings(plain))
     }
 
-    /// The one way the settings are written: JSON, sealed, replaced atomically.
+    /// The one way the settings are written: JSON, sealed, replaced atomically. The temporary file is
+    /// private from its creation and on the disk before it takes the old one's place.
     static func saveConfiguration(_ configuration: MemoryConfiguration, to url: URL, vault: MemoryVault) throws {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys]
-        try vault.sealData(encoder.encode(configuration)).write(to: url, options: .atomic)
-        chmod(url.path, 0o600)
+        let blob = try vault.sealData(encoder.encode(configuration))
+        let temporary = url.appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: temporary)
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { throw posixError() }
+        do {
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            try handle.write(contentsOf: blob)
+            try handle.synchronize()
+            try handle.close()
+            guard rename(temporary.path, url.path) == 0 else { throw posixError() }
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func removePlainSettings(_ url: URL) -> MemoryPlainSettingsLeftover? {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return nil
+        } catch {
+            return .notRemoved
+        }
     }
 
     /// Defaults that remove nothing. They stand in for settings that exist but cannot be read, and
@@ -507,16 +623,27 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     }
 
     /// Says which case happened, never what the settings hold (they name people and conversations).
-    private func logConfigurationLoad(_ outcome: ConfigurationLoad) {
-        switch outcome {
+    private func logConfigurationLoad(_ loaded: LoadedConfiguration) {
+        let metadata: Logger.Metadata = ["category": .string("memory")]
+        switch loaded.outcome {
         case .fresh, .sealed: break
         case .migrated: log("sealed the settings file earlier builds kept as plain text")
         case .migrationFailed:
             log("could not seal the plain settings file; using it as it is and trying again at the next launch")
         case .unreadable:
+            CotabbyLogger.app.error("Memory: the saved settings cannot be read; the file is kept", metadata: metadata)
+        case .unreadableUsingPlain:
             CotabbyLogger.app.error(
-                "Memory: the saved settings cannot be read; the file is kept and defaults are in use for this run",
-                metadata: ["category": .string("memory")])
+                "Memory: the sealed settings cannot be read; the older plain file is in use and kept", metadata: metadata)
+        }
+        switch loaded.leftover {
+        case nil: break
+        case .unreadable:
+            CotabbyLogger.app.warning("Memory: an older plain settings file cannot be read and is left in place",
+                                      metadata: metadata)
+        case .notRemoved:
+            CotabbyLogger.app.warning("Memory: the plain settings file is sealed but could not be removed",
+                                      metadata: metadata)
         }
     }
 
@@ -555,7 +682,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     func markChecked(source: String) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
-        guard !isStopped, configuration.sources[source]?.enabled == true else { return }
+        guard !isStopped, !settingsUnreadable, configuration.sources[source]?.enabled == true else { return }
         try store.setChecked(source: source, at: now())
     }
 
@@ -615,7 +742,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         writeLock.lock()
         defer { writeLock.unlock() }
         let configuration = configuration
-        guard !isStopped, configuration.sources[source]?.enabled == true else {
+        guard !isStopped, !settingsUnreadable, configuration.sources[source]?.enabled == true else {
             return IngestResult(stored: 0, dropped: records.count)
         }
         let excludedConversations = Set(configuration.privacy.excludedConversations)
@@ -734,6 +861,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     func forget(source: String, conversationsNotIn live: Set<String>) throws -> Int {
         writeLock.lock()
         defer { writeLock.unlock() }
+        guard !settingsUnreadable else { return 0 }
         let removed = try store.removeConversations(source: source, notIn: live)
         if !removed.isEmpty {
             bumpDataGeneration()
@@ -747,6 +875,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// Removes what the privacy settings no longer allow (never-remember entries, messages past the
     /// retention limit) from the store and, by record id, from the indexes. The caller holds `writeLock`.
     private func purgeForPrivacy() throws {
+        guard !settingsUnreadable else { return }
         let privacy = configuration.privacy
         try purge(excludedConversations: privacy.excludedConversations, excludedParticipants: privacy.excludedParticipants)
     }
@@ -772,7 +901,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private func purgeExpired() {
         writeLock.lock()
         defer { writeLock.unlock() }
-        guard !isStopped, configuration.privacy.retentionDays > 0 else { return }
+        guard !isStopped, !settingsUnreadable, configuration.privacy.retentionDays > 0 else { return }
         do {
             try purge(excludedConversations: [], excludedParticipants: [])
         } catch {

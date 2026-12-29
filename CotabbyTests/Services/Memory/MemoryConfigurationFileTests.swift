@@ -35,14 +35,37 @@ final class MemoryConfigurationFileTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func makeEngine() throws -> MemoryEngine {
+    private func makeEngine(embedding: any PassageEmbedding = EmbeddingCore()) throws -> MemoryEngine {
         try MemoryEngine(
             paths: paths, rootKey: key, modelURL: directory.appendingPathComponent("none.gguf"),
             conditions: {
                 EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
                                                    userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
-            }
+            },
+            embedding: embedding
         )
+    }
+
+    private func record(_ text: String, daysAgo: Double) -> MemoryIngestRecord {
+        MemoryIngestRecord(
+            sourceMessageID: text, conversationID: "chat", conversationTitle: "Chat", sender: "Ayşe", isFromMe: false,
+            timestamp: Date().addingTimeInterval(-daysAgo * 86_400), text: text, participants: [], subject: nil
+        )
+    }
+
+    /// A sealed file this key cannot open.
+    private func writeForeignSealedFile() throws -> Data {
+        let other = MemoryVault(rootKey: SymmetricKey(size: .bits256))
+        try MemoryEngine.saveConfiguration(MemoryConfiguration(), to: paths.configuration, vault: other)
+        return try Data(contentsOf: paths.configuration)
+    }
+
+    private func mode(_ url: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    }
+
+    private func storedMessages(_ engine: MemoryEngine) -> Int? {
+        engine.sources().first { $0.id == "apple_mail" }?.stats.messages
     }
 
     private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
@@ -84,6 +107,7 @@ final class MemoryConfigurationFileTests: XCTestCase {
         assertIsTheFixture(try makeEngine().configuration)
         XCTAssertFalse(exists(paths.legacyConfiguration))
         XCTAssertTrue(exists(paths.configuration))
+        XCTAssertEqual(try mode(paths.configuration), 0o600)
         let reloaded = MemoryEngine.loadConfiguration(paths, vault: vault)
         XCTAssertEqual(reloaded.outcome, .sealed)
         assertIsTheFixture(reloaded.configuration)
@@ -99,33 +123,112 @@ final class MemoryConfigurationFileTests: XCTestCase {
         XCTAssertFalse(exists(paths.legacyConfiguration))
     }
 
-    func test_aSealedFileMadeWithAnotherKeyIsLeftAsItIs() throws {
-        let other = MemoryVault(rootKey: SymmetricKey(size: .bits256))
-        try MemoryEngine.saveConfiguration(MemoryConfiguration(), to: paths.configuration, vault: other)
+    /// The plain file is then the only readable copy of the lists: it is used, and it stays through
+    /// every launch until its values are in a sealed file that reads back.
+    func test_anUnreadableSealedFileUsesThePlainOneAndKeepsBoth() throws {
+        let before = try writeForeignSealedFile()
         try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
-        let before = try Data(contentsOf: paths.configuration)
+
+        for _ in 0..<2 {
+            let engine = try makeEngine()
+            XCTAssertTrue(engine.status.settingsUnreadable)
+            XCTAssertTrue(engine.status.plainSettingsInUse)
+            assertIsTheFixture(engine.configuration)
+            XCTAssertThrowsError(try engine.updateConfiguration { $0.index.topK = 9 })
+            assertIsTheFixture(engine.configuration)
+            XCTAssertEqual(try Data(contentsOf: paths.configuration), before)
+            XCTAssertEqual(try Data(contentsOf: paths.legacyConfiguration), Data(plainJSON.utf8))
+        }
 
         let engine = try makeEngine()
-        XCTAssertTrue(engine.status.settingsUnreadable)
-        XCTAssertEqual(engine.configuration.privacy.retentionDays, 0, "stand-in settings remove nothing")
-        XCTAssertEqual(engine.configuration.enabledSourceIDs, [])
-        XCTAssertEqual(try Data(contentsOf: paths.configuration), before)
-        XCTAssertTrue(exists(paths.legacyConfiguration))
-
-        try engine.updateConfiguration { $0.index.topK = 9 }
+        try engine.replaceUnreadableSettings()
         XCTAssertFalse(engine.status.settingsUnreadable)
-        XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).configuration.index.topK, 9)
+        assertIsTheFixture(engine.configuration)
+        XCTAssertFalse(exists(paths.legacyConfiguration))
+        XCTAssertEqual(try Data(contentsOf: paths.unreadableConfiguration), before)
+        XCTAssertEqual(try mode(paths.unreadableConfiguration), 0o600)
+        let next = MemoryEngine.loadConfiguration(paths, vault: vault)
+        XCTAssertEqual(next.outcome, .sealed)
+        assertIsTheFixture(next.configuration)
     }
 
-    func test_aDamagedPlainFileIsNeverRemoved() throws {
+    /// Wrong key or cut short, with nothing else to go by: writes are refused until the user starts
+    /// over, and the old file is kept under another name, replacing an earlier one.
+    func test_unreadableSettingsAreReplacedOnlyOnRequest() throws {
+        for damage in ["another key", "truncated"] {
+            var before = try writeForeignSealedFile()
+            if damage == "truncated" {
+                try MemoryEngine.saveConfiguration(MemoryConfiguration(), to: paths.configuration, vault: vault)
+                before = try Data(contentsOf: paths.configuration).prefix(20)
+                try before.write(to: paths.configuration)
+            }
+            let engine = try makeEngine()
+            XCTAssertTrue(engine.status.settingsUnreadable, damage)
+            XCTAssertThrowsError(try engine.updateConfiguration { $0.index.topK = 9 }, damage) {
+                XCTAssertEqual($0 as? MemoryEngine.SettingsError, .unreadable)
+            }
+            XCTAssertEqual(try Data(contentsOf: paths.configuration), before, damage)
+
+            try engine.replaceUnreadableSettings()
+            XCTAssertEqual(try Data(contentsOf: paths.unreadableConfiguration), before, damage)
+            XCTAssertEqual(engine.configuration.privacy.retentionDays, 0)
+            XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).outcome, .sealed, damage)
+            try engine.updateConfiguration { $0.index.topK = 9 }
+            XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).configuration.index.topK, 9)
+        }
+    }
+
+    /// A running engine with unreadable settings removes nothing, even with a retention limit from
+    /// the plain file in force, and stores nothing.
+    func test_aRunningEngineWithUnreadableSettingsNeitherPurgesNorStores() throws {
+        let first = try makeEngine()
+        try first.updateConfiguration {
+            $0.sources["apple_mail"] = MemorySourceSettings(enabled: true)
+            $0.privacy.retentionDays = 0
+        }
+        try first.ingest(source: "apple_mail", records: [record("from long ago", daysAgo: 800)], cursor: "1")
+        _ = try writeForeignSealedFile()
+        try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
+
+        let engine = try makeEngine(embedding: IdleEmbedder())
+        try engine.start()
+        defer { engine.stop() }
+        XCTAssertEqual(engine.configuration.privacy.retentionDays, 90)
+        XCTAssertEqual(storedMessages(engine), 1)
+        let result = try engine.ingest(source: "apple_mail", records: [record("new today", daysAgo: 0)], cursor: "2")
+        XCTAssertEqual(result.stored, 0)
+        XCTAssertEqual(engine.cursor(source: "apple_mail"), "1")
+        XCTAssertEqual(try engine.forget(source: "apple_mail", conversationsNotIn: []), 0)
+        XCTAssertEqual(storedMessages(engine), 1)
+    }
+
+    func test_aDamagedPlainFileIsKeptAndSetAsideOnlyOnRequest() throws {
         let damaged = Data("{ \"privacy\": ".utf8)
         try damaged.write(to: paths.legacyConfiguration)
-        let loaded = MemoryEngine.loadConfiguration(paths, vault: vault)
-        XCTAssertEqual(loaded.outcome, .unreadable)
+        let engine = try makeEngine()
+        XCTAssertTrue(engine.status.settingsUnreadable)
+        XCTAssertThrowsError(try engine.updateConfiguration { $0.index.topK = 9 })
         XCTAssertFalse(exists(paths.configuration))
-        try MemoryEngine.saveConfiguration(loaded.configuration, to: paths.configuration, vault: vault)
+        try engine.replaceUnreadableSettings()
+        XCTAssertEqual(try Data(contentsOf: paths.unreadableLegacyConfiguration), damaged)
         XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).outcome, .sealed)
-        XCTAssertEqual(try Data(contentsOf: paths.legacyConfiguration), damaged)
+    }
+
+    func test_aPlainFileThatCannotBeRemovedOrReadIsReported() throws {
+        try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: paths.legacyConfiguration.path)
+        defer {
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: paths.legacyConfiguration.path)
+        }
+        let migrated = MemoryEngine.loadConfiguration(paths, vault: vault)
+        XCTAssertEqual(migrated.outcome, .migrated)
+        XCTAssertEqual(migrated.leftover, .notRemoved)
+        XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).leftover, .notRemoved)
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: paths.legacyConfiguration.path)
+        try Data("{".utf8).write(to: paths.legacyConfiguration)
+        XCTAssertEqual(try makeEngine().status.plainSettingsLeftover, .unreadable)
+        XCTAssertTrue(exists(paths.legacyConfiguration))
     }
 
     func test_aMigrationThatCannotWriteKeepsThePlainFileAndUsesIt() throws {
@@ -148,4 +251,12 @@ final class MemoryConfigurationFileTests: XCTestCase {
         XCTAssertEqual(second.configuration.enabledSourceIDs, ["apple_mail"])
         XCTAssertFalse(second.status.settingsUnreadable)
     }
+}
+
+/// Loads nothing and embeds nothing: enough to start an engine without a model.
+private final class IdleEmbedder: PassageEmbedding, @unchecked Sendable {
+    func load(modelPath: String) throws {}
+    func unload() {}
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1] }
+    func embedPassages(_ texts: [String]) throws -> [[Float]] { texts.map { _ in [1] } }
 }

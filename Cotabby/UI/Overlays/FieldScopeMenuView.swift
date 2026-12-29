@@ -121,6 +121,12 @@ struct FieldScopeMenuView: View {
                     ),
                     isAvailable: true
                 )
+                .disabled(memoryControl.settingsUnreadable)
+                if memoryControl.settingsUnreadable {
+                    Text("Memory's settings cannot be read. See Settings → Memory.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
 
                 // Answers' app switch is this app's place in the answer settings' disabled list.
                 // Shown only where answers can run at all: a mail app, or a chat app whose memory
@@ -145,6 +151,7 @@ struct FieldScopeMenuView: View {
                         ),
                         isAvailable: true
                     )
+                    .disabled(memoryControl.settingsUnreadable)
                 }
             }
 

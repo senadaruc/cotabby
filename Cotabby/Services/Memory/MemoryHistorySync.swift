@@ -153,6 +153,11 @@ final class MemoryHistorySync: ObservableObject {
     /// running for the source makes later calls no-ops.
     func sync(_ sourceID: String) async {
         guard runs[sourceID] == nil, let engine = engine(), let reader = reader(for: sourceID) else { return }
+        // Nothing would be stored: do not read the source, or call it up to date.
+        guard !engine.settingsUnreadable else {
+            lastOutcome[sourceID] = "Not synced: memory's saved settings cannot be read"
+            return
+        }
         let cancellation = SyncCancellation()
         let task = Task { await self.run(sourceID, engine: engine, reader: reader, cancellation: cancellation) }
         runs[sourceID] = SyncRun(cancellation: cancellation, task: task)

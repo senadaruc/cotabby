@@ -56,6 +56,7 @@ struct MemoryPlaygroundSection: View {
                             conversationKey = ""
                         }
                         .controlSize(.small)
+                        .disabled(control.settingsUnreadable)
                         .help("Forgets it and skips it in later syncs (Privacy lists it).")
                     }
                 }

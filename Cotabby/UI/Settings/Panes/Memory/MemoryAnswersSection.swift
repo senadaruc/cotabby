@@ -31,6 +31,7 @@ struct MemoryAnswersSection: View {
                         systemImage: "text.bubble"
                     )
                 }
+                .disabled(control.settingsUnreadable)
 
                 if answers.enabled {
                     confidenceSlider(answers)
@@ -74,6 +75,7 @@ struct MemoryAnswersSection: View {
                     control.updateAnswers(updated)
                 }
             ), in: 0.2...0.8, step: 0.05)
+            .disabled(control.settingsUnreadable)
             Text("Higher shows fewer, safer answers. Answers whose numbers or names are not in your messages are never shown.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

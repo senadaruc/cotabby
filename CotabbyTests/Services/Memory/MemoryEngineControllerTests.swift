@@ -88,6 +88,7 @@ final class MemoryEngineControllerTests: XCTestCase {
         try await waitUntil { controller.state == .running }
         XCTAssertNotNil(try keys.existingKey())
         XCTAssertTrue(controller.status.settingsUnreadable)
+        XCTAssertThrowsError(try XCTUnwrap(controller.engine).updateConfiguration { $0.index.topK = 9 })
         XCTAssertEqual(try Data(contentsOf: paths.configuration), sealed)
     }
 

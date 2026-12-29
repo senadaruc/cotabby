@@ -207,6 +207,13 @@ nonisolated struct MemorySearchResult: Equatable, Sendable {
     static let empty = MemorySearchResult(scope: "none", conversation: nil, elapsedMs: 0, hits: [])
 }
 
+/// Why a plain settings file is still on disk next to the sealed one.
+nonisolated enum MemoryPlainSettingsLeftover: Equatable, Sendable {
+    /// It does not decode, so nothing of it was carried over.
+    case unreadable
+    case notRemoved
+}
+
 /// What the engine reports about its indexes and background work, for the pane.
 nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     /// Passages in the in-memory vector index.
@@ -240,9 +247,12 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     /// Whether tags of the messages' words, which earlier builds stored, are still in the store's
     /// file although their tables are gone (`MemoryStore.holdsOldWordTags`).
     var holdsOldWordTags = false
-    /// Whether the saved settings could not be read, so defaults stand in until one is changed
-    /// (`MemoryEngine.loadConfiguration`).
+    /// Whether the saved settings could not be read: nothing is stored or removed and no setting can
+    /// be changed until the user starts over (`MemoryEngine.replaceUnreadableSettings`).
     var settingsUnreadable = false
+    /// Whether, while unreadable, the values in use are the older plain file's.
+    var plainSettingsInUse = false
+    var plainSettingsLeftover: MemoryPlainSettingsLeftover?
     /// The embedding model file.
     var modelBytes: Int64 = 0
     var modelName = ""
