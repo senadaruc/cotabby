@@ -213,6 +213,12 @@ final class MemoryHistorySync: ObservableObject {
                 if !hasMore, !cancellation.isCancelled, let live = reader.liveConversationIDs() {
                     try engine.forget(source: sourceID, conversationsNotIn: live)
                 }
+                // Checked even when nothing was new, or the run stopped at its time budget: the
+                // source was read without error. A cancelled run is not. Written here, off the
+                // main actor, because the engine's write lock can be held by another source's page.
+                if !cancellation.isCancelled {
+                    try engine.markChecked(source: sourceID)
+                }
                 return stored
             }.value
             guard !cancellation.isCancelled else { return }

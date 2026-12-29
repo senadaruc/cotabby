@@ -140,9 +140,16 @@ nonisolated struct MemorySource: Equatable, Identifiable, Sendable {
         let pending: Int
         let conversations: Int
         let newestTimestamp: Double?
+        /// When something new was last stored. Not when the source was last read: a sync that
+        /// finds nothing new leaves it alone.
         let lastSync: Double?
+        /// When a sync last completed without error, new messages or not; nil when none has since
+        /// this was recorded.
+        let lastChecked: Double?
 
-        static let empty = Stats(messages: 0, pending: 0, conversations: 0, newestTimestamp: nil, lastSync: nil)
+        static let empty = Stats(
+            messages: 0, pending: 0, conversations: 0, newestTimestamp: nil, lastSync: nil, lastChecked: nil
+        )
     }
 
     let id: String

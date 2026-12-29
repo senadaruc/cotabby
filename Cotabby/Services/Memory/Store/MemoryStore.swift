@@ -8,7 +8,8 @@ import Foundation
 /// Why one SQLite file: messages, scope keys and vectors change together (an edited message must
 /// lose its old vector, a forgotten source its conversations), and transactions keep them consistent.
 /// Tables: `messages`, `conversations` and `participants` (the scope keys), `cursors`, `vectors`
-/// (one per passage) and the keyword `terms`.
+/// (one per passage), the keyword `terms` and `sync_checks` (when each source was last read through
+/// without error, which a cursor cannot say: it only moves when there was something new).
 ///
 /// What is on disk: text, senders, subjects, titles, conversation ids, participants, cursors and
 /// vectors are sealed with `MemoryVault` (AES-GCM); lookups use HMAC tags (`conv_key`, `title_tag`,
@@ -123,6 +124,10 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         source TEXT PRIMARY KEY,
         cursor BLOB NOT NULL,
         updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_checks (
+        source TEXT PRIMARY KEY,
+        checked_at REAL NOT NULL
     );
     CREATE TABLE IF NOT EXISTS vectors (
         passage_id TEXT PRIMARY KEY,
@@ -556,7 +561,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         defer { lock.unlock() }
         willRemove?()
         try database.transaction {
-            for table in ["messages", "conversations", "participants", "cursors", "vectors", "term_documents"] {
+            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors", "term_documents"] {
                 try database.run("DELETE FROM \(table) WHERE source = ?", [.text(source)])
             }
             try database.run("DELETE FROM terms WHERE record_id NOT IN (SELECT record_id FROM term_documents)")
@@ -675,7 +680,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         defer { lock.unlock() }
         willRemove?()
         try database.transaction {
-            for table in ["messages", "conversations", "participants", "cursors", "vectors", "terms", "term_documents"] {
+            for table in ["messages", "conversations", "participants", "cursors", "sync_checks", "vectors", "terms", "term_documents"] {
                 try database.run("DELETE FROM \(table)")
             }
         }
@@ -690,6 +695,17 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             "INSERT INTO cursors(source, cursor, updated_at) VALUES (?, ?, ?) "
                 + "ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
             [.text(source), .blob(try vault.seal(cursor)), .real(Date().timeIntervalSince1970)]
+        )
+    }
+
+    /// Records that a sync of `source` completed without error at `date`, new messages or not.
+    func setChecked(source: String, at date: Date) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try database.run(
+            "INSERT INTO sync_checks(source, checked_at) VALUES (?, ?) "
+                + "ON CONFLICT(source) DO UPDATE SET checked_at = excluded.checked_at",
+            [.text(source), .real(date.timeIntervalSince1970)]
         )
     }
 
@@ -709,7 +725,10 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         let pending: Int
         let conversations: Int
         let newestTimestamp: Double?
+        /// When a sync last stored something new (its cursor moved).
         let lastSync: Double?
+        /// When a sync last completed without error; nil for a store not checked since it was recorded.
+        let lastChecked: Double?
     }
 
     func sourceStats(_ source: String) throws -> SourceStats {
@@ -721,9 +740,13 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             [.text(source)]
         ).first ?? [:]
         let lastSync = try database.rows("SELECT updated_at FROM cursors WHERE source = ?", [.text(source)]).first?["updated_at"]?.double
+        let lastChecked = try database.rows(
+            "SELECT checked_at FROM sync_checks WHERE source = ?", [.text(source)]
+        ).first?["checked_at"]?.double
         return SourceStats(
             messages: Int(row["n"]?.int ?? 0), pending: Int(row["pending"]?.int ?? 0),
-            conversations: Int(row["conversations"]?.int ?? 0), newestTimestamp: row["newest"]?.double, lastSync: lastSync
+            conversations: Int(row["conversations"]?.int ?? 0), newestTimestamp: row["newest"]?.double, lastSync: lastSync,
+            lastChecked: lastChecked
         )
     }
 

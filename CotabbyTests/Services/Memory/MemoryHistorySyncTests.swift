@@ -52,6 +52,43 @@ final class MemoryHistorySyncTests: XCTestCase {
         XCTAssertEqual(engine.cursor(source: PagedReader.source), "1", "the page read during the cancel is dropped with its cursor")
         XCTAssertTrue(sync.syncing.isEmpty)
         XCTAssertEqual(reader.pagesRead, 2, "nothing is read after the cancel")
+        XCTAssertNil(try storeStats(PagedReader.source).lastChecked, "a cancelled sync checked nothing through")
+    }
+
+    func test_aSyncThatFindsNothingNewMarksTheSourceCheckedAndLeavesLastSync() async throws {
+        let engine = try makeEngine()
+        try engine.ingest(source: PagedReader.source, records: [], cursor: "1")
+        let before = try storeStats(PagedReader.source)
+        XCTAssertNil(before.lastChecked)
+        let lastSync = try XCTUnwrap(before.lastSync)
+        let sync = MemoryHistorySync(readers: [EmptyReader()], engine: { engine }, isOnACPower: { true })
+
+        let started = Date().timeIntervalSince1970
+        await sync.sync(PagedReader.source)
+
+        let after = try storeStats(PagedReader.source)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(after.lastChecked), started)
+        XCTAssertEqual(after.lastSync, lastSync, "nothing new was stored")
+    }
+
+    func test_aSyncThatThrowsDoesNotMarkTheSourceChecked() async throws {
+        let engine = try makeEngine()
+        let sync = MemoryHistorySync(readers: [EmptyReader(fails: true)], engine: { engine }, isOnACPower: { true })
+
+        await sync.sync(PagedReader.source)
+
+        XCTAssertNotNil(sync.lastOutcome[PagedReader.source])
+        XCTAssertNil(try storeStats(PagedReader.source).lastChecked)
+    }
+
+    func test_aStoppedOrDisabledSourceIsNotMarkedChecked() throws {
+        let engine = try makeEngine()
+        try engine.markChecked(source: "whatsapp")
+        XCTAssertNil(try storeStats("whatsapp").lastChecked, "the source is off")
+
+        engine.markStopped()
+        try engine.markChecked(source: PagedReader.source)
+        XCTAssertNil(try storeStats(PagedReader.source).lastChecked)
     }
 
     func test_aStoppedEngineStoresNothing() throws {
@@ -124,6 +161,14 @@ final class MemoryHistorySyncTests: XCTestCase {
         XCTAssertNil(engine.cursor(source: WhatsAppFixture.source), "on battery it waits for the next round on AC")
     }
 
+    /// What the engine's store holds for a source, read through a second connection (the test
+    /// sources are not in the catalog, so `engine.sources()` does not list them).
+    private func storeStats(_ source: String) throws -> MemoryStore.SourceStats {
+        let store = try MemoryStore(path: directory.appendingPathComponent("messages.sqlite"),
+                                    vault: MemoryVault(rootKey: SymmetricKey(data: Data(0..<32))))
+        return try store.sourceStats(source)
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<200 where !condition() {
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -172,6 +217,19 @@ private final class PagedReader: MemoryHistoryReading, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return body()
+    }
+}
+
+/// A source with nothing new (an empty page and no cursor), or one that cannot be read.
+private struct EmptyReader: MemoryHistoryReading {
+    var fails = false
+    let sourceID = PagedReader.source
+
+    func readiness() -> MemorySourceReadiness { .ready }
+
+    func read(after cursor: String?, since: Date?, limit: Int) throws -> MemoryReadPage {
+        if fails { throw NSError(domain: "fixture", code: 3) }
+        return MemoryReadPage(records: [], nextCursor: nil, hasMore: false)
     }
 }
 

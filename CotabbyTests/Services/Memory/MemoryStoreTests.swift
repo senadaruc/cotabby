@@ -54,6 +54,25 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertThrowsError(try makeStore(key: SymmetricKey(data: Data(repeating: 0, count: 32))))
     }
 
+    // MARK: - Sync checks
+
+    func test_theLastCheckIsKeptPerSourceAndGoesWithItsSource() throws {
+        let store = try makeStore()
+        XCTAssertNil(try store.sourceStats("chat").lastChecked)
+        try store.setChecked(source: "chat", at: Date(timeIntervalSince1970: 100))
+        try store.setChecked(source: "chat", at: Date(timeIntervalSince1970: 200))
+        try store.setChecked(source: "mail", at: Date(timeIntervalSince1970: 300))
+        let reopened = try makeStore()
+        XCTAssertEqual(try reopened.sourceStats("chat").lastChecked, 200)
+        XCTAssertNil(try reopened.sourceStats("chat").lastSync, "checking stores no cursor")
+
+        try reopened.deleteSource("chat")
+        XCTAssertNil(try reopened.sourceStats("chat").lastChecked)
+        XCTAssertEqual(try reopened.sourceStats("mail").lastChecked, 300)
+        try reopened.deleteEverything()
+        XCTAssertNil(try reopened.sourceStats("mail").lastChecked)
+    }
+
     // MARK: - Writing
 
     func test_participantsNeverIncludeTheUser() throws {

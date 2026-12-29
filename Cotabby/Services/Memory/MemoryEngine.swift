@@ -312,7 +312,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             let settings = configuration.sources[descriptor.id]
             let stats = (try? store.sourceStats(descriptor.id)).map {
                 MemorySource.Stats(messages: $0.messages, pending: $0.pending, conversations: $0.conversations,
-                                   newestTimestamp: $0.newestTimestamp, lastSync: $0.lastSync)
+                                   newestTimestamp: $0.newestTimestamp, lastSync: $0.lastSync,
+                                   lastChecked: $0.lastChecked)
             } ?? .empty
             return MemorySource(
                 id: descriptor.id, title: descriptor.title, description: descriptor.description,
@@ -326,6 +327,16 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     func cursor(source: String) -> String? {
         try? store.cursor(source: source)
+    }
+
+    /// Records that `source` was just read through without error. A no-op once memory is stopped or
+    /// the source is off, like `ingest`: under `writeLock`, so it cannot write back a row for a
+    /// source that was switched off or deleted while the sync was ending.
+    func markChecked(source: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard !isStopped, configuration.sources[source]?.enabled == true else { return }
+        try store.setChecked(source: source, at: now())
     }
 
     /// Deletes everything stored from one source.

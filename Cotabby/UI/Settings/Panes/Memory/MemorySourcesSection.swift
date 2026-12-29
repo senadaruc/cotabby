@@ -177,10 +177,17 @@ struct MemorySourcesSection: View {
     static func statsLabel(_ stats: MemorySource.Stats) -> String {
         var parts = ["\(stats.messages) messages in \(stats.conversations) conversations"]
         if stats.pending > 0 { parts.append("\(stats.pending) waiting to be indexed") }
-        if let last = stats.lastSync {
-            parts.append("synced " + RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: last), relativeTo: Date()))
+        // A store not checked since checks were recorded only knows when it last got something new.
+        if let checked = stats.lastChecked {
+            parts.append("checked " + relativeTime(checked))
+        } else if let last = stats.lastSync {
+            parts.append("synced " + relativeTime(last))
         }
         return parts.joined(separator: " · ")
+    }
+
+    private static func relativeTime(_ timestamp: Double) -> String {
+        RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: timestamp), relativeTo: Date())
     }
 }
 
