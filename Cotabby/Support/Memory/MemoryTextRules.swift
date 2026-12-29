@@ -49,40 +49,55 @@ nonisolated enum ParticipantNormalizer {
 /// or a reply with someone new on it, into a conversation whose history they never saw. Each set of
 /// people (the user left out) within a thread is a conversation of its own, and memory's "exactly
 /// the same people" rules then hold by construction.
+///
+/// A message without a thread is a conversation of its own, and its id names its people just the same.
 nonisolated enum MailAudience {
     static func conversationID(thread: String, people: Set<String>) -> String {
-        thread + "|" + people.map(ParticipantNormalizer.normalize).sorted().joined(separator: ",")
+        thread + "|" + people.map { withoutFoldingIntoASCII($0, ParticipantNormalizer.normalize) }.sorted().joined(separator: ",")
     }
 
-    /// Whether the conversation stored as `conversationID` is one whose every message went to exactly
-    /// `people` (or, from New Outlook, came from that one person), as its id alone shows.
+    /// An address from a mail app's store, lowercased.
+    static func lowercased(_ address: String) -> String {
+        withoutFoldingIntoASCII(address) { $0.lowercased() }
+    }
+
+    /// Whether every message of the conversation stored as `conversationID` went to exactly `people`
+    /// (or, from New Outlook, came from that one person). Only an id that names its people can say so,
+    /// and they must be these, byte for byte.
     ///
-    /// Why the stored participants are not enough: earlier builds kept a whole thread or topic under
-    /// its bare id and added up everyone seen in it, and messages the mail app has since lost stay
-    /// there. Such a row can list Ayşe and Can while holding a mail only Ayşe got. An id that names
-    /// its audience, or stands for a single message, cannot have been filled that way.
+    /// Why the stored participants are not enough: they are only ever added to. A thread earlier
+    /// builds kept under its bare id lists everyone seen in it, and a bare `message-9` keeps the people
+    /// of the mail that was row 9 before the mail app gave the number to another one. Either can hold a
+    /// message that some of those people never got. When the people are in the id, mail with other
+    /// people has another id.
     static func isConversation(_ conversationID: String, exactlyWith people: Set<String>) -> Bool {
-        guard !people.isEmpty else { return false }
-        if conversationID.hasPrefix("hx") {
+        let named = Self.conversationID(thread: "", people: people)  // "|" and the people.
+        guard !people.isEmpty, isASCII(named) else { return false }
+        let id = conversationID.utf8
+        if conversationID.hasPrefix("hx:") || conversationID.hasPrefix("hx-topic:") {
             // New Outlook records name only their sender, so none can speak for several people. The
-            // sender follows the last part of the id; a topic may hold a "|" of its own.
-            guard people.count == 1, let person = people.first else { return false }
-            return conversationID.hasPrefix("hx:")
-                || (conversationID.hasPrefix("hx-topic:")
-                    && conversationID.hasSuffix("|" + ParticipantNormalizer.normalize(person)))
+            // sender ends the id; a topic may hold a "|" of its own.
+            return people.count == 1 && id.suffix(named.utf8.count).elementsEqual(named.utf8)
         }
-        if conversationID.hasPrefix("message-") { return isNumber(conversationID.dropFirst("message-".count)) }
-        // Thread ids are the mail apps' own row numbers, so the first "|" ends the thread even when an
+        // The rest starts with a row number of the mail app's, so the first "|" ends it even when an
         // address holds another one.
-        guard let bar = conversationID.firstIndex(of: "|") else { return false }
-        let thread = conversationID[..<bar]
-        return isNumber(thread.hasPrefix("thread-") ? thread.dropFirst("thread-".count) : thread)
-            && conversationID == Self.conversationID(thread: String(thread), people: people)
+        guard let bar = id.firstIndex(of: UInt8(ascii: "|")), id[bar...].elementsEqual(named.utf8) else { return false }
+        let start = conversationID[..<bar]
+        let prefix = ["thread-", "message-"].first(where: start.hasPrefix) ?? ""
+        let number = start.dropFirst(prefix.count)
+        return !number.isEmpty && number.utf8.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
     }
 
-    private static func isNumber(_ text: Substring) -> Bool {
-        !text.isEmpty && text.utf8.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+    /// `fold(address)`, or `address` as it is when folding would turn other characters into plain
+    /// ASCII. Unicode lowercases the Kelvin sign to "k", which would make a lookalike address equal to
+    /// the real one; left alone it stays visible in the conversation's id, and `isConversation`
+    /// refuses it.
+    private static func withoutFoldingIntoASCII(_ address: String, _ fold: (String) -> String) -> String {
+        let folded = fold(address)
+        return isASCII(folded) && !isASCII(address) ? address : folded
     }
+
+    private static func isASCII(_ text: String) -> Bool { text.utf8.allSatisfy { $0 < 0x80 } }
 }
 
 /// Removes secrets and boilerplate before a message is stored: anything stored can surface in a

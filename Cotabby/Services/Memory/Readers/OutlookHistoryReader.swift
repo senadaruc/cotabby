@@ -263,9 +263,9 @@ nonisolated struct OutlookHistoryReader: MemoryHistoryReading {
                 // Outlook's own thread id with the message's people (as for Apple Mail: a thread joined
                 // by headers a sender controls splits by audience); a missing or zero id is never a
                 // shared bucket.
-                conversationID: row["thread"]?.int
-                    .flatMap { $0 > 0 ? MailAudience.conversationID(thread: "thread-\($0)", people: people) : nil }
-                    ?? "message-\(id)",
+                conversationID: MailAudience.conversationID(
+                    thread: row["thread"]?.int.flatMap { $0 > 0 ? "thread-\($0)" : nil } ?? "message-\(id)", people: people
+                ),
                 conversationTitle: subject,
                 sender: senderName.isEmpty ? senderAddress : senderName,
                 isFromMe: isFromMe,
@@ -290,7 +290,7 @@ nonisolated struct OutlookHistoryReader: MemoryHistoryReading {
     /// Outlook stores address lists as "a@example.com; b@example.org".
     static func addresses(_ list: String?) -> [String] {
         (list ?? "").split(separator: ";")
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .map { MailAudience.lowercased($0.trimmingCharacters(in: .whitespaces)) }
             .filter { $0.contains("@") }
     }
 }

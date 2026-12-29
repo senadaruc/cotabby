@@ -293,8 +293,11 @@ final class MemoryHistoryReaderTests: XCTestCase {
     }
 
     func test_mailWithoutAThreadIsAConversationOfItsOwn() {
-        XCTAssertEqual(AppleMailHistoryReader.conversationID(thread: 0, rowID: 1, people: ["ayse@example.com"]), "message-1")
-        XCTAssertEqual(AppleMailHistoryReader.conversationID(thread: nil, rowID: 2, people: ["ayse@example.com"]), "message-2")
+        XCTAssertEqual(AppleMailHistoryReader.conversationID(thread: 0, rowID: 1, people: ["ayse@example.com"]),
+                       "message-1|ayse@example.com")
+        XCTAssertEqual(AppleMailHistoryReader.conversationID(thread: nil, rowID: 2, people: ["ayse@example.com"]),
+                       "message-2|ayse@example.com")
+        XCTAssertEqual(AppleMailHistoryReader.conversationID(thread: nil, rowID: 3, people: []), "message-3|")
     }
 
     /// Mail threads by References/In-Reply-To and subject, which any sender controls: a stranger
@@ -352,8 +355,11 @@ final class MemoryHistoryReaderTests: XCTestCase {
         let stranger = page.records[5]
         XCTAssertEqual(stranger.participants, ["mallory@example.org"])
         XCTAssertNotEqual(stranger.conversationID, page.records[0].conversationID)
-        XCTAssertEqual(page.records[2].conversationID, "message-4", "no thread id (0) is never a shared bucket")
-        XCTAssertEqual(page.records[3].conversationID, "message-5", "nor is a missing one")
+        func unthreaded(_ index: Int, _ id: Int) -> String {
+            MailAudience.conversationID(thread: "message-\(id)", people: Set(page.records[index].participants))
+        }
+        XCTAssertEqual(page.records[2].conversationID, unthreaded(2, 4), "no thread id (0) is never a shared bucket")
+        XCTAssertEqual(page.records[3].conversationID, unthreaded(3, 5), "nor is a missing one")
         XCTAssertTrue(page.hasMore, "New Outlook's store is read after the classic database")
         let (received, sent) = (page.records[0], page.records[1])
         XCTAssertEqual(received.conversationID, sent.conversationID)

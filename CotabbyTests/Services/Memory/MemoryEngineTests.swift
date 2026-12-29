@@ -671,7 +671,7 @@ final class MemoryEngineTests: XCTestCase {
         try engine.ingest(source: "apple_mail", records: [
             mail("7|ayse@example.com", "invoice for ayse", ["ayse@example.com"]),
             mail("7|ayse@example.com,can@example.com", "invoice for both", ["ayse@example.com", "can@example.com"]),
-            mail("message-9", "invoice without a thread", ["ayse@example.com"]),
+            mail("message-9|ayse@example.com", "invoice without a thread", ["ayse@example.com"]),
             mail("8|can@example.com", "invoice for can", ["can@example.com"])
         ], cursor: nil)
         try engine.ingest(source: "outlook", records: [
@@ -749,6 +749,48 @@ final class MemoryEngineTests: XCTestCase {
         try buildKeywords(engine)
         let scope = audience(["ayse@example.com", "can@example.com"], ["apple_mail", "outlook"])
         XCTAssertTrue(engine.search(query: "invoice", scope: scope).hits.isEmpty)
+    }
+
+    /// Mail gives a row number to another message when it rebuilds its index: the text under it is
+    /// replaced while the people of the first one stay. A note the user then wrote to themselves must
+    /// not come up in a mail to whoever got the first.
+    func test_aMessageThatTookOverARowNumberIsNotItsFirstReadersMail() throws {
+        let engine = try makeEngine(sources: ["apple_mail"])
+        try buildKeywords(engine)
+        func ingest(_ conversation: String, _ text: String, _ people: [String]) throws {
+            try engine.ingest(source: "apple_mail", records: [MemoryIngestRecord(
+                sourceMessageID: "9", conversationID: conversation, conversationTitle: "Invoice", sender: "Someone",
+                isFromMe: false, timestamp: Date(), text: text, participants: people, subject: "Invoice"
+            )], cursor: nil)
+        }
+        func found() -> [String] {
+            engine.search(query: "invoice", scope: audience(["ayse@example.com"], ["apple_mail"])).hits.map(\.text)
+        }
+        // As an earlier build stored both.
+        try ingest("message-9", "invoice for ayse", ["ayse@example.com"])
+        try ingest("message-9", "invoice note to myself", [])
+        XCTAssertEqual(found(), [])
+        // As the readers write them now: another audience is another conversation.
+        try ingest(AppleMailHistoryReader.conversationID(thread: nil, rowID: 9, people: ["ayse@example.com"]),
+                   "invoice for ayse", ["ayse@example.com"])
+        XCTAssertEqual(found(), ["invoice for ayse"])
+        try ingest(AppleMailHistoryReader.conversationID(thread: nil, rowID: 9, people: []), "invoice note to myself", [])
+        XCTAssertEqual(found(), [])
+    }
+
+    /// Newer conversations that are refused do not take the places of older ones that are not.
+    func test_refusedConversationsDoNotUseUpTheLimit() throws {
+        let engine = try makeEngine(sources: ["apple_mail"])
+        let now = Date()
+        func dated(_ conversation: String, _ text: String, _ age: Double) -> MemoryIngestRecord {
+            record(conversation, text, title: "Invoice", participants: ["ayse@example.com"],
+                   at: now.addingTimeInterval(-age), subject: "Invoice")
+        }
+        try engine.ingest(source: "apple_mail", records: (1...MemoryStore.sameAudienceLimit).map {
+            dated("\($0)", "invoice \($0) of an earlier build", Double($0))
+        } + [dated("900|ayse@example.com", "invoice for ayse", 3600)], cursor: nil)
+        let hits = engine.search(query: "invoice", scope: audience(["ayse@example.com"], ["apple_mail"])).hits
+        XCTAssertEqual(hits.map(\.text), ["invoice for ayse"])
     }
 
     func test_scopesWithDifferentAudiencesAreDifferent() {

@@ -20,7 +20,14 @@ final class MemoryTextRulesTests: XCTestCase {
             messageID: "m1", topic: "A | B", sender: "ayse@example.com", isOwnAddress: false).id))
         XCTAssertTrue(accepts(OutlookHistoryReader.hxConversation(
             messageID: "m1", topic: nil, sender: "ayse@example.com", isOwnAddress: false).id))
+        XCTAssertTrue(accepts("message-9|ayse@example.com"))
 
+        XCTAssertFalse(accepts("message-9"), "its row number may have been another mail's")
+        XCTAssertFalse(accepts("message-9|"))
+        XCTAssertFalse(accepts("message-9|ayse@example.com", both))
+        XCTAssertFalse(accepts("message-9|ayse@example.com,can@example.com"))
+        XCTAssertFalse(accepts("hx:m1"), "no person in it")
+        XCTAssertFalse(accepts("hx:m1|can@example.com"))
         XCTAssertFalse(accepts("7"), "an earlier build's whole thread")
         XCTAssertFalse(accepts("thread-7", both))
         XCTAssertFalse(accepts("hx-topic:invoice"), "an earlier build's whole topic")
@@ -30,8 +37,31 @@ final class MemoryTextRulesTests: XCTestCase {
         XCTAssertFalse(accepts("7|ayse@example.com", both))
         XCTAssertFalse(accepts("7|ayse@example.com,can@example.com"))
         XCTAssertFalse(accepts("7|", []))
-        XCTAssertFalse(accepts("message-"))
+        XCTAssertFalse(accepts("message-|ayse@example.com"))
         XCTAssertFalse(accepts("something|ayse@example.com"))
+    }
+
+    /// The Kelvin sign lowercases to "k": an address written with it must not become the real one on
+    /// its way into an id, from any of the mail readers.
+    func test_anAddressThatOnlyFoldsToAnotherIsNotThatPerson() {
+        let lookalike = "\u{212A}an@example.com"
+        let kan: Set<String> = ["kan@example.com"]
+        XCTAssertEqual(ParticipantNormalizer.normalize(lookalike), "kan@example.com", "why the id has to tell them apart")
+        XCTAssertEqual(MailAudience.lowercased("KAN@Example.com"), "kan@example.com")
+        XCTAssertEqual(MailAudience.lowercased(lookalike).unicodeScalars.first, "\u{212A}")
+        let ids = [
+            AppleMailHistoryReader.conversationID(thread: 7, rowID: 1, people: [MailAudience.lowercased(lookalike)]),
+            AppleMailHistoryReader.conversationID(thread: nil, rowID: 1, people: [lookalike]),
+            MailAudience.conversationID(thread: "thread-7", people: Set(OutlookHistoryReader.addresses(lookalike))),
+            OutlookHistoryReader.hxConversation(
+                messageID: "m1", topic: "Invoice", sender: MailAudience.lowercased(lookalike), isOwnAddress: false).id,
+            "hx:m1|\(lookalike)"
+        ]
+        for id in ids {
+            XCTAssertFalse(MailAudience.isConversation(id, exactlyWith: kan), id)
+            XCTAssertFalse(MailAudience.isConversation(id, exactlyWith: [lookalike]), "not even for itself")
+        }
+        XCTAssertTrue(MailAudience.isConversation("7|kan@example.com", exactlyWith: kan))
     }
 
     func test_scrubRedactsSecretsAndDropsOneTimeCodes() {

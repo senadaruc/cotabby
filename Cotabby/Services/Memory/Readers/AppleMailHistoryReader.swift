@@ -101,7 +101,7 @@ nonisolated struct AppleMailHistoryReader: MemoryHistoryReading {
         var records: [MemoryIngestRecord] = []
         for row in rows {
             guard let rowid = row["rowid"]?.int else { continue }
-            let senderAddress = (row["sender"]?.string ?? "").lowercased()
+            let senderAddress = MailAudience.lowercased(row["sender"]?.string ?? "")
             let summary = row["summary"]?.string ?? ""
             let body: String?
             if summary.count >= 40 {
@@ -155,12 +155,13 @@ nonisolated struct AppleMailHistoryReader: MemoryHistoryReading {
 
     /// Mail's own thread id plus the message's people (everyone but the user). A missing or zero id
     /// (no thread) gives the message a conversation of its own, never a bucket shared with every
-    /// other unthreaded message. The people are part of the id because Mail threads by headers a
+    /// other unthreaded message; it names its people too, since Mail can give a row number to another
+    /// message when it rebuilds its index. The people are part of the id because Mail threads by headers a
     /// sender controls: a stranger who joins a thread, or a reply with someone new on it, becomes
     /// another conversation instead of gaining the thread's history.
     static func conversationID(thread: Int64?, rowID: Int64, people: Set<String>) -> String {
-        guard let thread, thread > 0 else { return "message-\(rowID)" }
-        return MailAudience.conversationID(thread: String(thread), people: people)
+        let start = thread.flatMap { $0 > 0 ? String($0) : nil } ?? "message-\(rowID)"
+        return MailAudience.conversationID(thread: start, people: people)
     }
 
     /// Sent and junk folder names across providers and the user's languages, compared without case

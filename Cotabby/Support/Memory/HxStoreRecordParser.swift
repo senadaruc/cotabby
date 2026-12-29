@@ -65,7 +65,7 @@ nonisolated enum HxStoreRecordParser {
         guard let messageClass = strings.first(where: { $0.hasPrefix("IPM.") }), isRemembered(messageClass),
               let messageID = strings.first(where: isMessageID) else { return nil }
         let senderIndex = strings.firstIndex(where: isAddress)
-        let senderAddress = senderIndex.map { strings[$0].lowercased() }
+        let senderAddress = senderIndex.map { MailAudience.lowercased(strings[$0]) }
         let senderName = senderIndex.flatMap { index -> String? in
             guard index + 1 < strings.count else { return nil }
             let next = strings[index + 1]

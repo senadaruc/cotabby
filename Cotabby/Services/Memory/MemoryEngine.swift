@@ -1259,13 +1259,15 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         // The store skips a blank name; here it would mean a recipient who was not understood.
         guard !people.isEmpty, !people.contains("") else { return [] }
         let seen = (try? store.conversationsSeenBy(
-            audience: audience, excluding: nil, sources: sources.intersection(Self.mailSources)
+            audience: audience, excluding: nil, sources: sources.intersection(Self.mailSources), limit: nil
         )) ?? []
-        let conversations = seen.filter {
+        // Limited after the refusals, or old conversations that cannot be used would take the places
+        // of ones that can. Lazy, so ids are decrypted only until there are enough.
+        let conversations = Array(seen.lazy.filter {
             MailAudience.isConversation(
-                store.conversationName(source: $0.source, conversationKey: $0.conversationKey).id, exactlyWith: people
+                self.store.conversationName(source: $0.source, conversationKey: $0.conversationKey).id, exactlyWith: people
             )
-        }
+        }.prefix(MemoryStore.sameAudienceLimit))
         guard !conversations.isEmpty else { return [] }
         return scopedHybrid(query: query, conversations: conversations, topK: topK)
     }

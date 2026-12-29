@@ -1041,6 +1041,9 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         }
     }
 
+    /// Conversations with the same people that one search looks at, the most recent ones.
+    static let sameAudienceLimit = 50
+
     /// (source, conversation key) pairs with EXACTLY the same people as `audience`, most recent
     /// first: the "same person" scope.
     ///
@@ -1055,9 +1058,11 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// `sources` keeps other sources out (nil: any source; empty: none). It matters when `audience`
     /// is mail addresses: a chat contact's display name is a participant too, and a contact can call
     /// themselves by someone else's address. Filtered in the query, so conversations of other sources
-    /// never use up `limit`.
+    /// never use up `limit`; a caller that refuses some of the results itself passes nil and limits
+    /// what is left.
     func conversationsSeenBy(
-        audience: [String], excluding: (source: String, conversationKey: String)?, sources: Set<String>? = nil, limit: Int = 50
+        audience: [String], excluding: (source: String, conversationKey: String)?, sources: Set<String>? = nil,
+        limit: Int? = sameAudienceLimit
     ) throws -> [(source: String, conversationKey: String)] {
         let tags = Array(Set(audience.filter { !ParticipantNormalizer.normalize($0).isEmpty }.map(participantTag))).sorted()
         guard !tags.isEmpty, sources?.isEmpty != true else { return [] }
@@ -1076,7 +1081,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             ORDER BY MAX(c.last_timestamp) DESC LIMIT ?
             """,
             wanted.map { .text($0) } + [.integer(Int64(tags.count))] + tags.map { .text($0) }
-                + [.integer(Int64(tags.count)), .integer(Int64(limit))]
+                + [.integer(Int64(tags.count)), .integer(limit.map(Int64.init) ?? -1)]  // SQLite: no limit.
         )
         return rows.compactMap { row in
             guard let source = row["source"]?.string, let convKey = row["conv_key"]?.string else { return nil }
