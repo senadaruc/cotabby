@@ -437,7 +437,7 @@ final class CloudDocumentsTests: XCTestCase {
         try store.upsert(source: "whatsapp", records: [record("chat", 0, "old chat", at: old)])
         let purged = try store.purge(excludedConversations: [], excludedParticipants: [], olderThan: Date().timeIntervalSince1970,
                                      keepingAllOf: MemorySourceCatalog.sourcesKeepingAllDates)
-        XCTAssertEqual(purged, 1, "the old chat goes, the old document stays")
+        XCTAssertEqual(purged, [store.recordID(source: "whatsapp", sourceMessageID: "chat#0")], "the old chat goes, the old document stays")
         XCTAssertEqual(try store.sourceStats("google_drive").messages, 1)
         XCTAssertTrue(MemorySourceCatalog.keepsAllDates("onedrive"))
         XCTAssertFalse(MemorySourceCatalog.keepsAllDates("apple_mail"))

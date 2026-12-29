@@ -188,12 +188,13 @@ final class MemoryStoreTests: XCTestCase {
             record("c1", "from the boss", sender: "Boss", title: "Boss", participants: ["Boss"]),
             record("c2", "lunch at noon", sender: "Can", title: "Can", participants: ["Can"])
         ])
-        XCTAssertEqual(try store.purge(excludedConversations: [], excludedParticipants: ["Boss"], olderThan: nil), 1)
+        XCTAssertEqual(try store.purge(excludedConversations: [], excludedParticipants: ["Boss"], olderThan: nil).count, 1)
         XCTAssertTrue(try store.findConversations(title: "Boss", sources: ["chat"]).isEmpty)
         XCTAssertNil(try store.conversation(source: "chat", conversationID: "c1"))
         XCTAssertTrue(try store.conversationsSeenBy(audience: ["boss"], excluding: ("chat", "")).isEmpty)
         XCTAssertEqual(try store.findConversations(title: "Can", sources: ["chat"]).count, 1)
-        XCTAssertEqual(try store.purge(excludedConversations: ["c2"], excludedParticipants: [], olderThan: nil), 1)
+        XCTAssertEqual(try store.purge(excludedConversations: ["c2"], excludedParticipants: [], olderThan: nil),
+                       [store.recordID(source: "chat", sourceMessageID: "c2:lunch at noon")])
         XCTAssertNil(try store.conversation(source: "chat", conversationID: "c2"))
     }
 
@@ -218,7 +219,10 @@ final class MemoryStoreTests: XCTestCase {
         ])
         let removed = try store.purge(excludedConversations: [], excludedParticipants: ["boss"],
                                       olderThan: Date().addingTimeInterval(-365 * 86_400).timeIntervalSince1970)
-        XCTAssertEqual(removed, 2)
+        XCTAssertEqual(Set(removed), [
+            store.recordID(source: "chat", sourceMessageID: "c1:from the boss today"),
+            store.recordID(source: "chat", sourceMessageID: "c2:an old message here")
+        ])
         XCTAssertEqual(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.conversationID), ["c3"])
     }
 

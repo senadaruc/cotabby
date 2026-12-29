@@ -60,6 +60,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private let embedding: any PassageEmbedding
     private let index = FlatVectorIndex(dimensions: 0)
     private let conditions: @Sendable () async -> EmbeddingSchedulePolicy.Conditions
+    /// The clock retention goes by (a test moves it instead of waiting).
+    private let now: @Sendable () -> Date
 
     private let configurationLock = NSLock()
     private var configurationValue: MemoryConfiguration
@@ -104,16 +106,19 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// waiting for the model waits for at most one call).
     static let messagesPerStep = 32
     static let passagesPerCall = 8
+    /// How often a running engine removes what has passed the retention limit since it started.
+    static let retentionPurgeInterval: TimeInterval = 6 * 3600
 
     /// Opens the store with the root key and loads the settings. Throws `MemoryVault.VaultError
     /// .keyMismatch` when the store was encrypted with another key.
     init(
         paths: Paths, rootKey: SymmetricKey, modelURL: URL,
         conditions: @escaping @Sendable () async -> EmbeddingSchedulePolicy.Conditions,
-        embedding: any PassageEmbedding = EmbeddingCore()
+        embedding: any PassageEmbedding = EmbeddingCore(), now: @escaping @Sendable () -> Date = { Date() }
     ) throws {
         self.paths = paths
         self.embedding = embedding
+        self.now = now
         self.conditions = conditions
         modelPath = modelURL.path
         let size = (try? FileManager.default.attributesOfItem(atPath: modelURL.path)[.size] as? NSNumber)?.int64Value ?? 0
@@ -179,7 +184,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         // was costs a single failed call.
         let retried = try store.retrySetAside()
         if retried > 0 { log("trying \(retried) messages again that could not be indexed before") }
-        try purgeForPrivacy()
+        try writeLock.withLock { try purgeForPrivacy() }
         reloadIndex()
         indexingTask?.cancel()
         indexingTask = Task.detached(priority: .utility) { [weak self] in
@@ -252,7 +257,6 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         try Self.saveConfiguration(after, to: paths.configuration)
         if after.privacy != before.privacy {
             try purgeForPrivacy()
-            reloadIndex()
         }
         // A source reading another folder now: what it read from the old one (records, cursor)
         // must not stay, or the new folder's older files would be skipped and same-named ones
@@ -444,7 +448,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     private func retentionCutoff(_ configuration: MemoryConfiguration) -> Date? {
         configuration.privacy.retentionDays > 0
-            ? Date().addingTimeInterval(-Double(configuration.privacy.retentionDays) * 86_400) : nil
+            ? now().addingTimeInterval(-Double(configuration.privacy.retentionDays) * 86_400) : nil
     }
 
     /// Forgets the conversations of `source` that it no longer has (`MemoryHistoryReading
@@ -465,6 +469,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         return removed.count
     }
 
+    /// Removes what the privacy settings no longer allow (never-remember entries, messages past the
+    /// retention limit) from the store and, by record id, from the index. The caller holds `writeLock`.
     private func purgeForPrivacy() throws {
         let privacy = configuration.privacy
         let removed = try store.purge(
@@ -472,7 +478,27 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             olderThan: retentionCutoff(configuration)?.timeIntervalSince1970,
             keepingAllOf: MemorySourceCatalog.sourcesKeepingAllDates
         )
-        if removed > 0 { log("purged \(removed) messages for privacy settings") }
+        guard !removed.isEmpty else { return }
+        index.remove(recordIDs: Set(removed))
+        bumpDataGeneration()
+        updateStatus { status in
+            status.passages = self.index.count
+            status.vectorBytes = self.index.byteSize
+            status.databaseBytes = self.databaseBytes()
+        }
+        log("purged \(removed.count) messages for privacy settings")
+    }
+
+    /// The indexing loop's own purge, so an app that runs for weeks still forgets on time.
+    private func purgeExpired() {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard !isStopped, configuration.privacy.retentionDays > 0 else { return }
+        do {
+            try purgeForPrivacy()
+        } catch {
+            log("retention purge failed: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Indexing
@@ -494,7 +520,12 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private func indexingLoop() async {
         var embeddedThisRun = 0
         var runStarted = Date()
+        var lastPurge = now()  // `start` purged just before this task began.
         while !Task.isCancelled {
+            if now().timeIntervalSince(lastPurge) >= Self.retentionPurgeInterval {
+                lastPurge = now()  // Also when it fails: the next try is the next interval's.
+                purgeExpired()
+            }
             let sources = enabledSources
             let pending = (try? store.unindexedCount(sources: sources)) ?? 0
             var current = await conditions()

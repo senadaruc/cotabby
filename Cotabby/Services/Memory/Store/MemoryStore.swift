@@ -559,11 +559,12 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         conversationNames.removeAll()
     }
 
-    /// Deletes excluded and expired messages with their vectors and terms. Returns how many went.
+    /// Deletes excluded and expired messages with their vectors and terms. Returns the deleted
+    /// record ids, for the in-memory index.
     @discardableResult
     func purge(
         excludedConversations: [String], excludedParticipants: [String], olderThan: Double?, keepingAllOf retained: Set<String> = []
-    ) throws -> Int {
+    ) throws -> [String] {
         lock.lock()
         defer { lock.unlock() }
         return try database.transaction {
@@ -602,7 +603,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             // An excluded conversation or person leaves nothing behind: no sealed title or name,
             // no title or participant tag that would still match.
             if !ids.isEmpty { try deleteEmptyConversations() }
-            return ids.count
+            return Array(ids)
         }
     }
 

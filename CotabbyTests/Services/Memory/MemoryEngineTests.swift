@@ -23,7 +23,8 @@ final class MemoryEngineTests: XCTestCase {
     }
 
     private func makeEngine(
-        sources: [String], modelURL: URL? = nil, embedding: any PassageEmbedding = EmbeddingCore()
+        sources: [String], modelURL: URL? = nil, embedding: any PassageEmbedding = EmbeddingCore(),
+        now: @escaping @Sendable () -> Date = { Date() }
     ) throws -> MemoryEngine {
         let engine = try MemoryEngine(
             paths: MemoryEngine.Paths(dataDirectory: directory),
@@ -33,7 +34,7 @@ final class MemoryEngineTests: XCTestCase {
                 EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
                                                    userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
             },
-            embedding: embedding
+            embedding: embedding, now: now
         )
         try engine.updateConfiguration { configuration in
             for source in sources { configuration.sources[source] = MemorySourceSettings(enabled: true) }
@@ -258,6 +259,46 @@ final class MemoryEngineTests: XCTestCase {
         try engine.start()
         defer { engine.stop() }
         try await waitUntil("indexed") { engine.status.passages == 1 && engine.status.setAsideMessages == MemoryEngine.messagesPerStep }
+    }
+
+    // MARK: - Retention
+
+    /// A message that passes the retention limit while the app runs leaves the store and the
+    /// index; a document as old stays.
+    func test_retentionIsEnforcedWhileRunning() async throws {
+        let clock = TestClock()
+        let engine = try makeEngine(sources: ["whatsapp", "icloud_drive"], embedding: FakeEmbedder(), now: { clock.now })
+        try engine.updateConfiguration { $0.index.vectorWeight = 0.7 }
+        let almostExpired = clock.now.addingTimeInterval(-364.9 * 86_400)
+        try engine.ingest(source: "whatsapp", records: [
+            record("c1", "the old invoice", at: almostExpired), record("c1", "the new invoice", at: clock.now)
+        ], cursor: nil)
+        try engine.ingest(source: "icloud_drive", records: [record("doc", "the invoice handbook", at: almostExpired)], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("indexed") { engine.status.passages == 3 && !engine.status.isIndexing }
+        var everything = MemoryEngine.Scope()
+        everything.global = true
+        XCTAssertEqual(engine.search(query: "invoice", scope: everything).hits.count, 3)
+
+        let generation = engine.dataGeneration
+        clock.advance(MemoryEngine.retentionPurgeInterval)
+        engine.wakeIndexing()
+        try await waitUntil("purged") { engine.status.passages == 2 }
+        XCTAssertEqual(Set(engine.search(query: "invoice", scope: everything).hits.map(\.text)), ["the new invoice", "the invoice handbook"])
+        XCTAssertEqual(engine.sources().first { $0.id == "whatsapp" }?.stats.messages, 1)
+        XCTAssertGreaterThanOrEqual(engine.dataGeneration, generation + 2, "before the removal and after")
+    }
+
+    /// Excluding a conversation takes exactly its passages out of the index, without a reload.
+    func test_anExclusionLeavesTheIndexAtOnce() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        try engine.ingest(source: "whatsapp", records: [record("c1", "first chat"), record("c2", "second chat")], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("indexed") { engine.status.passages == 2 }
+        try engine.updateConfiguration { $0.privacy.excludedConversations = ["c1"] }
+        XCTAssertEqual(engine.status.passages, 1)
     }
 
     // MARK: - Scope rule
@@ -534,4 +575,13 @@ private final class FakeEmbedder: PassageEmbedding, @unchecked Sendable {
         }
         return texts.map { _ in [1, 0, 0, 0] }
     }
+}
+
+/// A clock the test moves by hand.
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date()
+
+    var now: Date { lock.withLock { value } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { value += seconds } }
 }
