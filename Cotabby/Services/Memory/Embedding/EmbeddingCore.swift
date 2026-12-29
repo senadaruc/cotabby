@@ -14,7 +14,7 @@ import Foundation
 /// Like `LlamaRuntimeCore`, this is deliberately not a Swift actor: native calls block for their
 /// whole duration, and an actor would hold its executor (and every other caller) meanwhile. Callers
 /// run it off the main actor. Owned by `MemoryEngine` for as long as memory is on.
-nonisolated final class EmbeddingCore: @unchecked Sendable {
+nonisolated final class EmbeddingCore: PassageEmbedding, @unchecked Sendable {
     enum EmbeddingError: LocalizedError {
         case notLoaded
         case loadFailed(String)
@@ -165,4 +165,15 @@ nonisolated final class EmbeddingCore: @unchecked Sendable {
             throw EmbeddingError.failed
         }
     }
+}
+
+/// What `MemoryEngine` needs from an embedding model. `EmbeddingCore` is the only production
+/// conformer; the protocol exists so tests can hand the engine a model that fails for one text,
+/// which the real one cannot be made to do on demand. The engine owns its embedder, and calls it
+/// from any thread off the main actor.
+nonisolated protocol PassageEmbedding: AnyObject, Sendable {
+    func load(modelPath: String) throws
+    func unload()
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float]
+    func embedPassages(_ texts: [String]) throws -> [[Float]]
 }

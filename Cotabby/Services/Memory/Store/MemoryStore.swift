@@ -16,6 +16,9 @@ import Foundation
 /// stay plain, so ordering and per-source counts need no decryption. (The settings file next to
 /// the store, `config.json`, is plain JSON, never-remember lists included.)
 ///
+/// `messages.indexed` is where a message stands with background indexing: 0 pending, 1 indexed,
+/// 2 set aside (it could not be indexed: `setAside`). "Pending" always means exactly 0.
+///
 /// Thread safety: one connection behind one lock. Callers keep work under the lock short; bulk
 /// writes arrive in batches, so a search never waits behind a whole sync.
 nonisolated final class MemoryStore: @unchecked Sendable {
@@ -493,7 +496,8 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     }
 
     /// Drops every vector not made by `model` (the embedding model changed) and marks their
-    /// messages for indexing again. Returns how many vectors were dropped.
+    /// messages for indexing again. Returns how many vectors were dropped. When any were, messages
+    /// the old model could not index are pending again too: the new one may manage them.
     @discardableResult
     func invalidateVectors(notMadeBy model: String) throws -> Int {
         lock.lock()
@@ -503,8 +507,43 @@ nonisolated final class MemoryStore: @unchecked Sendable {
                 "UPDATE messages SET indexed = 0 WHERE record_id IN (SELECT DISTINCT record_id FROM vectors WHERE model != ?)",
                 [.text(model)]
             )
-            return try database.run("DELETE FROM vectors WHERE model != ?", [.text(model)])
+            let dropped = try database.run("DELETE FROM vectors WHERE model != ?", [.text(model)])
+            if dropped > 0 { try database.run("UPDATE messages SET indexed = 0 WHERE indexed = 2") }
+            return dropped
         }
+    }
+
+    /// Marks pending messages as impossible to index, so the indexing loop stops reading them and
+    /// reaches the older ones behind them. They stay stored and findable by their words. A changed
+    /// message, a new model, a rebuilt index or `retrySetAside` makes them pending again.
+    ///
+    /// `textTags` (record id to the content tag the message had when it was read) leaves out a
+    /// message edited since: what failed was its old text. Returns how many were marked.
+    @discardableResult
+    func setAside(recordIDs: [String], textTags: [String: String] = [:]) throws -> Int {
+        guard !recordIDs.isEmpty else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        return try database.transaction {
+            var marked = 0
+            for recordID in recordIDs {
+                if let tag = textTags[recordID] {
+                    marked += try database.run("UPDATE messages SET indexed = 2 WHERE record_id = ? AND indexed = 0 AND text_tag = ?",
+                                               [.text(recordID), .text(tag)])
+                } else {
+                    marked += try database.run("UPDATE messages SET indexed = 2 WHERE record_id = ? AND indexed = 0", [.text(recordID)])
+                }
+            }
+            return marked
+        }
+    }
+
+    /// Makes every set-aside message pending again. Returns how many there were.
+    @discardableResult
+    func retrySetAside() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return try database.run("UPDATE messages SET indexed = 0 WHERE indexed = 2")
     }
 
     func deleteSource(_ source: String) throws {
@@ -683,7 +722,9 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     }
 
     /// Messages not yet indexed, newest first (recent history matters most, so it becomes
-    /// searchable first), from `sources`.
+    /// searchable first), from `sources`. A row whose text does not decrypt can never be indexed,
+    /// so it is set aside here, under the same lock: left pending it would be read again forever.
+    /// The result may therefore be shorter than `limit`, even empty, while more are pending.
     func unindexedMessages(sources: [String], limit: Int) throws -> [StoredMessage] {
         guard !sources.isEmpty else { return [] }
         lock.lock()
@@ -693,16 +734,36 @@ nonisolated final class MemoryStore: @unchecked Sendable {
             "SELECT * FROM messages WHERE indexed = 0 AND source IN (\(placeholders)) ORDER BY timestamp DESC LIMIT ?",
             sources.map { .text($0) } + [.integer(Int64(limit))]
         )
-        return rows.compactMap(stored)
+        var messages: [StoredMessage] = []
+        var unreadable: [String] = []
+        for row in rows {
+            if let message = stored(row) {
+                messages.append(message)
+            } else if let recordID = row["record_id"]?.string {
+                unreadable.append(recordID)
+            }
+        }
+        try setAside(recordIDs: unreadable)  // The lock is recursive.
+        return messages
     }
 
     func unindexedCount(sources: [String]) throws -> Int {
+        try count(sources: sources, indexed: 0)
+    }
+
+    /// How many messages of `sources` are set aside.
+    func setAsideCount(sources: [String]) throws -> Int {
+        try count(sources: sources, indexed: 2)
+    }
+
+    private func count(sources: [String], indexed: Int64) throws -> Int {
         guard !sources.isEmpty else { return 0 }
         lock.lock()
         defer { lock.unlock() }
         let placeholders = sources.map { _ in "?" }.joined(separator: ",")
         return Int(try database.rows(
-            "SELECT COUNT(*) AS n FROM messages WHERE indexed = 0 AND source IN (\(placeholders))", sources.map { .text($0) }
+            "SELECT COUNT(*) AS n FROM messages WHERE indexed = ? AND source IN (\(placeholders))",
+            [.integer(indexed)] + sources.map { .text($0) }
         ).first?["n"]?.int ?? 0)
     }
 

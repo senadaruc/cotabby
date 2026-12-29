@@ -16,6 +16,7 @@ struct MemoryIndexStatsView: View {
         Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
             row("Stored", stored)
             row("Searchable", searchable)
+            if status.setAsideMessages > 0 { row("Not indexed", notIndexed) }
             row("On disk", "Database \(Self.bytes(status.databaseBytes)) · Model \(Self.bytes(status.modelBytes))")
             row("In RAM", "Vectors \(Self.bytes(Int64(status.vectorBytes)))"
                 + (status.dimensions > 0 ? " · \(status.dimensions.formatted()) dimensions per passage" : ""))
@@ -40,6 +41,10 @@ struct MemoryIndexStatsView: View {
         var text = "\(status.passages.formatted()) passages"
         if status.pendingMessages > 0 { text += " · \(status.pendingMessages.formatted()) messages waiting to be indexed" }
         return text
+    }
+
+    private var notIndexed: String {
+        "\(status.setAsideMessages.formatted()) \(status.setAsideMessages == 1 ? "message" : "messages") could not be indexed"
     }
 
     private var indexing: String {

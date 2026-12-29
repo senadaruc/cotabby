@@ -205,6 +205,9 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     var passages = 0
     /// Messages stored but not yet searchable by meaning.
     var pendingMessages = 0
+    /// Messages of the enabled sources that could not be indexed (unreadable, or the model fails on
+    /// them). Not pending: they are tried again at the next launch or when they change.
+    var setAsideMessages = 0
     /// Resident size of the vectors.
     var vectorBytes = 0
     /// What background indexing is doing or waiting for ("Indexing 1,200 of 31,000", "Waiting for power").

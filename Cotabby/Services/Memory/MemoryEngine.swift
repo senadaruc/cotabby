@@ -57,7 +57,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     let modelIdentifier: String
     private let modelPath: String
     private let store: MemoryStore
-    private let embedding = EmbeddingCore()
+    private let embedding: any PassageEmbedding
     private let index = FlatVectorIndex(dimensions: 0)
     private let conditions: @Sendable () async -> EmbeddingSchedulePolicy.Conditions
 
@@ -109,9 +109,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// .keyMismatch` when the store was encrypted with another key.
     init(
         paths: Paths, rootKey: SymmetricKey, modelURL: URL,
-        conditions: @escaping @Sendable () async -> EmbeddingSchedulePolicy.Conditions
+        conditions: @escaping @Sendable () async -> EmbeddingSchedulePolicy.Conditions,
+        embedding: any PassageEmbedding = EmbeddingCore()
     ) throws {
         self.paths = paths
+        self.embedding = embedding
         self.conditions = conditions
         modelPath = modelURL.path
         let size = (try? FileManager.default.attributesOfItem(atPath: modelURL.path)[.size] as? NSNumber)?.int64Value ?? 0
@@ -173,6 +175,10 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         if try store.invalidateVectors(notMadeBy: modelIdentifier) > 0 {
             log("embedding model changed; messages will be indexed again")
         }
+        // One more attempt per launch: a failure that was not the message's own heals, and one that
+        // was costs a single failed call.
+        let retried = try store.retrySetAside()
+        if retried > 0 { log("trying \(retried) messages again that could not be indexed before") }
         try purgeForPrivacy()
         reloadIndex()
         indexingTask?.cancel()
@@ -497,8 +503,10 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             case .wait(let reason):
                 if embeddedThisRun > 0 { log("indexed \(embeddedThisRun) passages") }
                 embeddedThisRun = 0
+                let setAside = (try? store.setAsideCount(sources: sources)) ?? 0
                 updateStatus { status in
                     status.pendingMessages = pending
+                    status.setAsideMessages = setAside
                     status.isIndexing = false
                     status.activity = pending == 0 ? "Up to date" : reason
                 }
@@ -509,16 +517,19 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 }
             case .run:
                 if embeddedThisRun == 0 { runStarted = Date() }
+                var embedded = 0
                 do {
-                    embeddedThisRun += try await indexStep(sources: sources, pending: pending)
+                    embedded = try await indexStep(sources: sources, pending: pending)
                 } catch {
                     log("indexing step failed: \(error.localizedDescription)")
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
                 }
+                embeddedThisRun += embedded
                 let elapsed = Date().timeIntervalSince(runStarted)
                 let remaining = (try? store.unindexedCount(sources: sources)) ?? 0
+                let setAside = (try? store.setAsideCount(sources: sources)) ?? 0
                 updateStatus { status in
                     status.pendingMessages = remaining
+                    status.setAsideMessages = setAside
                     status.isIndexing = remaining > 0
                     status.passages = self.index.count
                     status.vectorBytes = self.index.byteSize
@@ -527,7 +538,13 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                     status.databaseBytes = self.databaseBytes()
                     status.activity = remaining > 0 ? "Indexing: \(remaining) messages to go" : "Up to date"
                 }
-                await Task.yield()
+                if embedded == 0, remaining >= pending {
+                    // Nothing moved (the step failed, or found nothing it could do): the next one
+                    // would find the same, so never go straight round again.
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                } else {
+                    await Task.yield()
+                }
             }
         }
     }
@@ -543,6 +560,10 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// The schedule is asked again between native calls, so a suggestion that starts mid-step (or
     /// heat, or unplugging during a backlog) stops the rest of the step: the messages embedded
     /// whole so far are saved, the others stay pending.
+    ///
+    /// When a call fails for another reason than cancellation, its messages are embedded one at a
+    /// time from there, and one that fails by itself is set aside: a single bad message must not
+    /// keep the step, and everything older, from ever being indexed.
     private func indexStep(sources: [String], pending: Int) async throws -> Int {
         let messages = try store.unindexedMessages(sources: sources, limit: Self.messagesPerStep)
         guard !messages.isEmpty else { return 0 }
@@ -558,25 +579,75 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 passages.append(PendingPassage(message: position, passageID: passageID, text: chunk))
             }
         }
+        // `vectors` always covers a prefix of `passages`; a set-aside message's passages hold empty
+        // placeholders in it, so the messages after it still count as embedded whole.
         var vectors: [[Float]] = []
-        for start in stride(from: 0, to: passages.count, by: Self.passagesPerCall) {
+        var setAside = Set<Int>()
+        var embedded = 0
+        var calls = 0
+        // Messages up to this position are embedded one per call: a call that mixed them failed.
+        var aloneThrough = -1
+        while vectors.count < passages.count {
             guard !Task.isCancelled else { return 0 }
-            if start > 0 {
+            if calls > 0 {
                 var current = await conditions()
                 current.pendingPassages = pending
                 if case .wait = EmbeddingSchedulePolicy.decide(current) { break }
             }
-            let slice = passages[start..<min(start + Self.passagesPerCall, passages.count)]
-            vectors += try embedding.embedPassages(slice.map(\.text))
+            calls += 1
+            let start = vectors.count
+            let message = passages[start].message
+            var slice = passages[start..<min(start + Self.passagesPerCall, passages.count)]
+            if message <= aloneThrough { slice = slice.prefix { $0.message == message } }
+            do {
+                vectors += try embedding.embedPassages(slice.map(\.text))
+                embedded += slice.count
+            } catch where Self.blamesText(error) {
+                guard let last = slice.last?.message, last == message else {
+                    aloneThrough = slice.last?.message ?? message
+                    continue
+                }
+                // Failed with no other message in the call: this one is why.
+                let failed = messages[message]
+                try store.setAside(recordIDs: [failed.recordID], textTags: [failed.recordID: failed.textTag])
+                log("could not index \(failed.recordID), set aside: \(error.localizedDescription)")
+                setAside.insert(message)
+                let end = passages[start...].firstIndex { $0.message != message } ?? passages.count
+                vectors += Array(repeating: [], count: end - start)
+            }
         }
         let whole = Self.wholeMessages(passageMessages: passages.map(\.message), embedded: vectors.count,
                                        messageCount: messages.count)
-        guard whole > 0 else { return 0 }
+        guard whole > 0 else { return 0 }  // Nothing kept, so nothing counts as embedded.
         var grouped: [Int: [(passageID: String, vector: [UInt16])]] = [:]
-        for (passage, vector) in zip(passages, vectors) where passage.message < whole {
+        for (passage, vector) in zip(passages, vectors) where passage.message < whole && !setAside.contains(passage.message) {
             grouped[passage.message, default: []].append((passage.passageID, HalfPrecision.encode(vector)))
         }
-        let entries = messages.prefix(whole).enumerated().map { (message: $0.element, passages: grouped[$0.offset] ?? []) }
+        try saveStep(messages.prefix(whole).enumerated().filter { !setAside.contains($0.offset) }
+            .map { (message: $0.element, passages: grouped[$0.offset] ?? []) })
+        return embedded
+    }
+
+    /// Whether a failed passage call may be the fault of the texts it was given. A cancelled call or
+    /// a model that is not loaded (memory is stopping) says nothing about them, and must not set
+    /// messages aside.
+    private static func blamesText(_ error: Error) -> Bool {
+        switch error {
+        case EmbeddingCore.EmbeddingError.cancelled, EmbeddingCore.EmbeddingError.notLoaded,
+             EmbeddingCore.EmbeddingError.loadFailed, is CancellationError:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// Stores a step's vectors and adds them to the index. Under `writeLock`, so a removal cannot
+    /// fall between the two and leave the index holding a message the store no longer has.
+    private func saveStep(
+        _ entries: [(message: MemoryStore.StoredMessage, passages: [(passageID: String, vector: [UInt16])])]
+    ) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         // Only messages unchanged since they were read are saved (an edit during the step keeps
         // its new terms and stays pending).
         let saved = try store.saveIndexEntries(entries, model: modelIdentifier)
@@ -587,7 +658,6 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                                          vector: $0.vector)
             }
         })
-        return vectors.count
     }
 
     /// How many of a step's messages (in order) have every passage embedded, when the first

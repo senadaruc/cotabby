@@ -111,6 +111,61 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertTrue(try store.vectors(model: "m").isEmpty)
     }
 
+    /// A set-aside message is neither pending nor read for indexing, until it is retried, edited,
+    /// the index is rebuilt or the embedding model changes.
+    func test_setAsideMessagesAreNotPendingUntilSomethingChanges() throws {
+        let store = try makeStore()
+        try store.upsert(source: "chat", records: [record("c1", "the bad message", id: "bad"), record("c1", "a good message", id: "good")])
+        let bad = store.recordID(source: "chat", sourceMessageID: "bad")
+        let good = store.recordID(source: "chat", sourceMessageID: "good")
+        func pending() throws -> Set<String> { Set(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.recordID)) }
+
+        XCTAssertEqual(try store.setAside(recordIDs: [bad]), 1)
+        XCTAssertEqual(try pending(), [good])
+        XCTAssertEqual(try store.unindexedCount(sources: ["chat"]), 1)
+        XCTAssertEqual(try store.sourceStats("chat").pending, 1)
+        XCTAssertEqual(try store.setAsideCount(sources: ["chat"]), 1)
+        XCTAssertEqual(try store.retrySetAside(), 1)
+        XCTAssertEqual(try pending(), [bad, good])
+
+        try store.setAside(recordIDs: [bad])
+        try store.upsert(source: "chat", records: [record("c1", "the bad message, edited", id: "bad")])
+        XCTAssertEqual(try pending(), [bad, good], "an edited message gets a fresh attempt")
+
+        try store.setAside(recordIDs: [bad])
+        try store.resetIndex()
+        XCTAssertEqual(try pending(), [bad, good], "so does everything when the index is rebuilt")
+
+        let message = try XCTUnwrap(try store.unindexedMessages(sources: ["chat"], limit: 10).first { $0.recordID == good })
+        try store.saveIndexEntries([(message, [("p1", HalfPrecision.encode([1, 0]))])], model: "old")
+        XCTAssertEqual(try store.setAside(recordIDs: [bad, good]), 1, "an indexed message is never set aside")
+        try store.invalidateVectors(notMadeBy: "old")
+        XCTAssertEqual(try pending(), [], "the same model changes nothing")
+        try store.invalidateVectors(notMadeBy: "new")
+        XCTAssertEqual(try pending(), [bad, good])
+    }
+
+    /// The failure was the old text's: a message edited while it was being embedded stays pending.
+    func test_aMessageEditedSinceItWasReadIsNotSetAside() throws {
+        let store = try makeStore()
+        try store.upsert(source: "chat", records: [record("c1", "original text here", id: "m1")])
+        let read = try XCTUnwrap(try store.unindexedMessages(sources: ["chat"], limit: 1).first)
+        try store.upsert(source: "chat", records: [record("c1", "edited text here", id: "m1")])
+        XCTAssertEqual(try store.setAside(recordIDs: [read.recordID], textTags: [read.recordID: read.textTag]), 0)
+        XCTAssertEqual(try store.unindexedCount(sources: ["chat"]), 1)
+    }
+
+    func test_anUndecryptableMessageIsSetAsideInsteadOfStayingPending() throws {
+        let store = try makeStore()
+        try store.upsert(source: "chat", records: [record("c1", "damaged on disk", id: "bad"), record("c1", "a good message", id: "good")])
+        let other = try MemoryDatabase(path: directory.appendingPathComponent("messages.sqlite").path)
+        try other.run("UPDATE messages SET text = ? WHERE record_id = ?",
+                      [.blob(Data("garbage".utf8)), .text(store.recordID(source: "chat", sourceMessageID: "bad"))])
+        XCTAssertEqual(try store.unindexedMessages(sources: ["chat"], limit: 10).map(\.text), ["a good message"])
+        XCTAssertEqual(try store.unindexedCount(sources: ["chat"]), 1)
+        XCTAssertEqual(try store.setAsideCount(sources: ["chat"]), 1)
+    }
+
     /// A later read can move a message to another conversation (a corrected mail audience) or
     /// correct who wrote it; the stored message follows, and an emptied conversation goes.
     func test_aMessageMovedOrReattributedIsUpdated() throws {

@@ -22,7 +22,9 @@ final class MemoryEngineTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func makeEngine(sources: [String], modelURL: URL? = nil) throws -> MemoryEngine {
+    private func makeEngine(
+        sources: [String], modelURL: URL? = nil, embedding: any PassageEmbedding = EmbeddingCore()
+    ) throws -> MemoryEngine {
         let engine = try MemoryEngine(
             paths: MemoryEngine.Paths(dataDirectory: directory),
             rootKey: SymmetricKey(data: Data(0..<32)),
@@ -30,7 +32,8 @@ final class MemoryEngineTests: XCTestCase {
             conditions: {
                 EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
                                                    userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
-            }
+            },
+            embedding: embedding
         )
         try engine.updateConfiguration { configuration in
             for source in sources { configuration.sources[source] = MemorySourceSettings(enabled: true) }
@@ -178,6 +181,83 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertEqual(MemoryEngine.wholeMessages(passageMessages: owners, embedded: 1, messageCount: 3), 0)
         XCTAssertEqual(MemoryEngine.wholeMessages(passageMessages: owners, embedded: 0, messageCount: 3), 0)
         XCTAssertEqual(MemoryEngine.wholeMessages(passageMessages: [], embedded: 0, messageCount: 2), 2)
+    }
+
+    // MARK: - Background indexing
+
+    private func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(15)
+        while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(condition(), what)
+    }
+
+    /// One message the model fails on, newer than a whole step of others: everything else is
+    /// indexed, only it is set aside, and the next launch tries it again.
+    func test_aMessageTheModelFailsOnIsSetAsideAndTheOthersAreIndexed() async throws {
+        let embedder = FakeEmbedder(failingOn: "poison")
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: embedder)
+        let start = Date()
+        try engine.ingest(source: "whatsapp", records: [record("c1", "the poison message", at: start)]
+            + (1...40).map { record("c1", "ordinary message \($0)", at: start.addingTimeInterval(-Double($0))) }, cursor: nil)
+        try engine.start()
+        try await waitUntil("the others are indexed") { engine.status.passages == 40 && engine.status.setAsideMessages == 1 }
+        try await waitUntil("nothing is left") { engine.status.pendingMessages == 0 && !engine.status.isIndexing }
+        XCTAssertEqual(engine.sources().first { $0.id == "whatsapp" }?.stats.pending, 0)
+        XCTAssertEqual(embedder.failures, 2, "once with the others, once alone")
+        engine.stop()
+
+        let next = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        try next.start()
+        defer { next.stop() }
+        try await waitUntil("tried again") { next.status.passages == 41 && next.status.setAsideMessages == 0 }
+    }
+
+    /// A long message that fails in a later call leaves none of its passages behind, and the
+    /// message sharing that call is kept.
+    func test_aLongMessageThatFailsPartWayIsSetAsideWhole() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder(failingOn: "poison"))
+        try engine.updateConfiguration {
+            $0.index.chunkSize = 64
+            $0.index.chunkOverlap = 0
+        }
+        let long = (Array(repeating: "word", count: 64 * 10) + ["poison"]).joined(separator: " ")
+        try engine.ingest(source: "whatsapp", records: [
+            record("c1", "newest message"), record("c1", long, at: Date().addingTimeInterval(-10)),
+            record("c1", "oldest message", at: Date().addingTimeInterval(-20))
+        ], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("set aside") { engine.status.setAsideMessages == 1 && engine.status.pendingMessages == 0 }
+        XCTAssertEqual(engine.status.passages, 2)
+    }
+
+    /// A model that is not loaded says nothing about the messages: they stay pending, and the loop
+    /// pauses instead of spinning.
+    func test_anUnloadedModelSetsNothingAsideAndDoesNotSpin() async throws {
+        let embedder = FakeEmbedder(failingOn: "message", error: .notLoaded)
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: embedder)
+        try engine.ingest(source: "whatsapp", records: [record("c1", "a message")], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("tried") { embedder.failures > 0 && engine.status.pendingMessages == 1 }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertEqual(embedder.failures, 1)
+        XCTAssertEqual(engine.status.setAsideMessages, 0)
+        XCTAssertEqual(engine.status.pendingMessages, 1)
+    }
+
+    /// Rows that no longer decrypt, newest first and filling a whole step, do not hide the rest.
+    func test_undecryptableMessagesDoNotStallIndexing() async throws {
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: FakeEmbedder())
+        let cut = Date()
+        try engine.ingest(source: "whatsapp", records: [record("c1", "a readable message", at: cut.addingTimeInterval(-60))]
+            + (0..<MemoryEngine.messagesPerStep).map { record("c1", "damaged \($0)", at: cut) }, cursor: nil)
+        let other = try MemoryDatabase(path: engine.paths.store.path)
+        try other.run("UPDATE messages SET text = ? WHERE timestamp > ?",
+                      [.blob(Data("garbage".utf8)), .real(cut.timeIntervalSince1970 - 30)])
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("indexed") { engine.status.passages == 1 && engine.status.setAsideMessages == MemoryEngine.messagesPerStep }
     }
 
     // MARK: - Scope rule
@@ -424,5 +504,34 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertGreaterThan(result.hits.first?.similarity ?? 0, 0.3)
         let turkish = engine.search(query: "when do we meet tomorrow", scope: scope("Ayşe", ["whatsapp"]), topK: 1)
         XCTAssertEqual(turkish.hits.first?.text, "Yarın saat üçte Karaköy'de buluşalım.", "across languages")
+    }
+}
+
+/// An embedding model without a model: every text gets the same vector, except that a call
+/// containing `failingOn` throws, as llama.cpp does for a batch it cannot decode.
+private final class FakeEmbedder: PassageEmbedding, @unchecked Sendable {
+    private let failingOn: String?
+    private let error: EmbeddingCore.EmbeddingError
+    private let lock = NSLock()
+    private var failureCount = 0
+
+    init(failingOn: String? = nil, error: EmbeddingCore.EmbeddingError = .failed) {
+        self.failingOn = failingOn
+        self.error = error
+    }
+
+    var failures: Int { lock.withLock { failureCount } }
+
+    func load(modelPath: String) throws {}
+    func unload() {}
+
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
+
+    func embedPassages(_ texts: [String]) throws -> [[Float]] {
+        if let failingOn, texts.contains(where: { $0.contains(failingOn) }) {
+            lock.withLock { failureCount += 1 }
+            throw error
+        }
+        return texts.map { _ in [1, 0, 0, 0] }
     }
 }
