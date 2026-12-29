@@ -251,7 +251,7 @@ nonisolated final class FlatVectorIndex: VectorSearching, @unchecked Sendable {
         let blockRows = min(Self.blockRows, candidates.count)
         var scores = [Float](repeating: 0, count: blockRows)
         var block = [Float](repeating: 0, count: blockRows * dimensions)
-        var best = BestRows(limit: limit)
+        var best = BestRows<Float>(limit: limit)
 
         rows.withUnsafeBufferPointer { rowBuffer in
             block.withUnsafeMutableBufferPointer { blockBuffer in
@@ -323,20 +323,20 @@ nonisolated final class FlatVectorIndex: VectorSearching, @unchecked Sendable {
 
 /// The best `limit` rows offered so far, best first: what a search keeps instead of sorting every
 /// score. A sorted array, because `limit` is small (at most 60) and nearly every row is turned away
-/// by one comparison with the last place.
-nonisolated private struct BestRows {
+/// by one comparison with the last place. Shared with `KeywordIndex`, whose scores are `Double`.
+nonisolated struct BestRows<Score: BinaryFloatingPoint> {
     let limit: Int
-    private(set) var rows: [(row: Int, score: Float)] = []
+    private(set) var rows: [(row: Int, score: Score)] = []
 
     init(limit: Int) {
         self.limit = limit
     }
 
     /// `precedes` orders two rows whose scores are equal.
-    mutating func offer(row: Int, score: Float, precedes: (Int, Int) -> Bool) {
+    mutating func offer(row: Int, score: Score, precedes: (Int, Int) -> Bool) {
         // Not a number compares false with everything and would break the order.
         guard !score.isNaN else { return }
-        func isBetter(than other: (row: Int, score: Float)) -> Bool {
+        func isBetter(than other: (row: Int, score: Score)) -> Bool {
             score != other.score ? score > other.score : precedes(row, other.row)
         }
         if rows.count >= limit {
