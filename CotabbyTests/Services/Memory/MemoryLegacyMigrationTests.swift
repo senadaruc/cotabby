@@ -694,7 +694,9 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         XCTAssertEqual(paths.dataDirectory.path, "/Users/someone/Library/Application Support/Cotabby Dev/Memory/data")
         XCTAssertEqual(paths.modelsDirectory.path, "/Users/someone/Library/Application Support/Cotabby Dev/Memory/Models")
         XCTAssertEqual(MemoryEngine.Paths(dataDirectory: paths.dataDirectory).store.lastPathComponent, "messages.sqlite")
-        XCTAssertEqual(MemoryEngine.Paths(dataDirectory: paths.dataDirectory).configuration.lastPathComponent, "config.json")
+        XCTAssertEqual(MemoryEngine.Paths(dataDirectory: paths.dataDirectory).configuration.lastPathComponent, "config.sealed")
+        XCTAssertEqual(MemoryEngine.Paths(dataDirectory: paths.dataDirectory).legacyConfiguration.lastPathComponent,
+                       "config.json")
         XCTAssertTrue(MemoryPaths.standard().root.path.hasSuffix("/Memory"))
         // The Python leftovers never include the store, its settings or the model.
         let doomed = Set(paths.obsoleteItems.map(\.path))
@@ -706,7 +708,8 @@ final class MemoryLegacyMigrationTests: XCTestCase {
     /// A settings file as the earlier build wrote it, with answer settings and per-source choices:
     /// everything survives a load and save by this build.
     func test_anEarlierSettingsFileKeepsEveryChoice() throws {
-        let file = directory.appendingPathComponent("config.json")
+        let paths = MemoryEngine.Paths(dataDirectory: directory)
+        let vault = MemoryVault(rootKey: SymmetricKey(data: Data(0..<32)))
         try Data("""
         {
           "answers": { "disabled_apps": ["com.apple.mail"], "enabled": true, "minimum_confidence": 0.6 },
@@ -718,10 +721,10 @@ final class MemoryLegacyMigrationTests: XCTestCase {
             "documents": { "answer_source": false, "enabled": false, "options": { "folder": "/tmp/notes" } }
           }
         }
-        """.utf8).write(to: file)
-        let loaded = MemoryEngine.loadConfiguration(file)
-        try MemoryEngine.saveConfiguration(loaded, to: file)
-        let saved = MemoryEngine.loadConfiguration(file)
+        """.utf8).write(to: paths.legacyConfiguration)
+        let loaded = MemoryEngine.loadConfiguration(paths, vault: vault).configuration
+        try MemoryEngine.saveConfiguration(loaded, to: paths.configuration, vault: vault)
+        let saved = MemoryEngine.loadConfiguration(paths, vault: vault).configuration
         XCTAssertEqual(saved, loaded)
         XCTAssertEqual(saved.answers.enabled, true)
         XCTAssertEqual(saved.answers.minimumConfidence, 0.6)

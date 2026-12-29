@@ -23,7 +23,7 @@ final class MemoryEngineController: ObservableObject {
         case starting
         case running
         case failed(String)
-        /// The store was encrypted with a key this Mac's Keychain no longer has.
+        /// The store or the settings were encrypted with a key this Mac's Keychain no longer has.
         case keyMismatch
         /// On, but held unloaded while the Mac's memory is full (`suspend(reason:)`); starts again
         /// on its own when memory recovers.
@@ -223,15 +223,30 @@ final class MemoryEngineController: ObservableObject {
     /// model). The files are removed only after any engine, a starting one included, has stopped,
     /// so a closing connection can never touch the new store's journal. The returned task finishes
     /// once they are gone.
+    ///
+    /// Sealed settings whose key is lost hold `start` back (`rootKey`), so deleting is also where the
+    /// user agrees to a new key. The old file stays; the engine runs on defaults until a setting is
+    /// changed.
     @discardableResult
     func deleteMemoryData() -> Task<Void, Never> {
         let stopping = stop()
-        let store = MemoryEngine.Paths(dataDirectory: paths.dataDirectory).store
+        let paths = MemoryEngine.Paths(dataDirectory: self.paths.dataDirectory)
+        let keyStore = keyStore
         return Task {
             await stopping.value
             for suffix in ["", "-wal", "-shm"] {
-                try? FileManager.default.removeItem(atPath: store.path + suffix)
+                try? FileManager.default.removeItem(atPath: paths.store.path + suffix)
             }
+            await Task.detached {
+                guard FileManager.default.fileExists(atPath: paths.configuration.path) else { return }
+                // A Keychain that fails to answer (not: has no key) creates nothing.
+                do {
+                    if try keyStore.existingKey() == nil { _ = try keyStore.createKey() }
+                } catch {
+                    CotabbyLogger.app.error("Memory: could not create a new key: \(error.localizedDescription)",
+                                            metadata: ["category": .string("memory")])
+                }
+            }.value
             objectWillChange.send()
             if isEnabled { start() }
         }
@@ -264,7 +279,7 @@ final class MemoryEngineController: ObservableObject {
             await previous?.value
             do {
                 let engine = try await Task.detached(priority: .userInitiated) { () throws -> MemoryEngine in
-                    let key = try keyStore.existingKey() ?? keyStore.createKey()
+                    let key = try Self.rootKey(keyStore, paths: paths)
                     return try makeEngine(paths, key, modelURL, conditions)
                 }.value
                 guard isEnabled, generation == startGeneration else {
@@ -279,6 +294,18 @@ final class MemoryEngineController: ObservableObject {
                 if generation == startGeneration { state = .failed(error.localizedDescription) }
             }
         }
+    }
+
+    /// The Keychain's key, created on first use. Never created while sealed settings are there: a
+    /// new key could not open them, and would hide that the old one is missing.
+    nonisolated private static func rootKey(
+        _ keyStore: any TypingHistoryKeyStore, paths: MemoryEngine.Paths
+    ) throws -> SymmetricKey {
+        if let key = try keyStore.existingKey() { return key }
+        guard !FileManager.default.fileExists(atPath: paths.configuration.path) else {
+            throw MemoryVault.VaultError.keyMismatch
+        }
+        return try keyStore.createKey()
     }
 
     /// Makes a started engine the running one and mirrors its status for the pane.

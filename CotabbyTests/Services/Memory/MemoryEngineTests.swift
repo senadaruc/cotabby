@@ -143,10 +143,11 @@ final class MemoryEngineTests: XCTestCase {
     /// A hand-edited settings file with a whole number beyond Int's range still loads (the value
     /// stays a Double) instead of trapping at launch; ordinary whole numbers read as integers.
     func test_aHugeOptionNumberLoads() throws {
-        let url = directory.appendingPathComponent("config.json")
+        let paths = MemoryEngine.Paths(dataDirectory: directory)
         try Data(#"{"sources": {"documents": {"enabled": true, "options": {"limit": 1e20, "count": 3, "ratio": 2.5}}}}"#.utf8)
-            .write(to: url)
-        let options = MemoryEngine.loadConfiguration(url).sources["documents"]?.options
+            .write(to: paths.legacyConfiguration)
+        let vault = MemoryVault(rootKey: SymmetricKey(data: Data(0..<32)))
+        let options = MemoryEngine.loadConfiguration(paths, vault: vault).configuration.sources["documents"]?.options
         XCTAssertEqual(options?["count"], "3")
         XCTAssertEqual(options?["ratio"], "2.5")
         XCTAssertEqual(options?["limit"], String(1e20))

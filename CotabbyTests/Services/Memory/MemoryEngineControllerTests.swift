@@ -33,9 +33,11 @@ final class MemoryEngineControllerTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func makeController(factory: @escaping MemoryEngineController.EngineFactory) -> MemoryEngineController {
+    private func makeController(
+        keyStore: any TypingHistoryKeyStore = FixedKeyStore(), factory: @escaping MemoryEngineController.EngineFactory
+    ) -> MemoryEngineController {
         let controller = MemoryEngineController(
-            paths: MemoryPaths(root: root), userDefaults: defaults, keyStore: FixedKeyStore(),
+            paths: MemoryPaths(root: root), userDefaults: defaults, keyStore: keyStore,
             isOnACPower: { true }, makeEngine: factory
         )
         Self.retained.append(controller)
@@ -63,6 +65,30 @@ final class MemoryEngineControllerTests: XCTestCase {
         XCTAssertTrue(controller.engine === second, "the late engine never replaces the running one")
         XCTAssertFalse(second.isStopped)
         XCTAssertEqual(made.count, 2)
+    }
+
+    /// Sealed settings and no key in the Keychain: nothing makes a new key behind the user's back.
+    /// Deleting the memory is the consent; the old settings file stays.
+    func test_aLostKeyIsNotReplacedUntilTheMemoryIsDeleted() async throws {
+        let paths = MemoryEngine.Paths(dataDirectory: MemoryPaths(root: root).dataDirectory)
+        try FileManager.default.createDirectory(at: paths.dataDirectory, withIntermediateDirectories: true)
+        let lost = MemoryVault(rootKey: SymmetricKey(size: .bits256))
+        try MemoryEngine.saveConfiguration(MemoryConfiguration(), to: paths.configuration, vault: lost)
+        let sealed = try Data(contentsOf: paths.configuration)
+        let keys = EmptyKeyStore()
+        let controller = makeController(keyStore: keys) { paths, key, modelURL, conditions in
+            try MemoryEngine(paths: paths, rootKey: key, modelURL: modelURL, conditions: conditions)
+        }
+
+        controller.setEnabled(true)
+        try await waitUntil { controller.state == .keyMismatch }
+        XCTAssertNil(try keys.existingKey())
+
+        await controller.deleteMemoryData().value
+        try await waitUntil { controller.state == .running }
+        XCTAssertNotNil(try keys.existingKey())
+        XCTAssertTrue(controller.status.settingsUnreadable)
+        XCTAssertEqual(try Data(contentsOf: paths.configuration), sealed)
     }
 
     /// Memory switched off still lets the user delete what it stored; nothing starts.
@@ -170,6 +196,22 @@ private nonisolated struct FixedKeyStore: TypingHistoryKeyStore {
     func existingKey() throws -> SymmetricKey? { SymmetricKey(data: Data(0..<32)) }
     func createKey() throws -> SymmetricKey { SymmetricKey(data: Data(0..<32)) }
     func deleteKey() throws {}
+}
+
+/// A Keychain that has no key until one is created.
+private nonisolated final class EmptyKeyStore: TypingHistoryKeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var key: SymmetricKey?
+
+    func existingKey() throws -> SymmetricKey? { lock.withLock { key } }
+    func createKey() throws -> SymmetricKey {
+        lock.withLock {
+            let created = SymmetricKey(size: .bits256)
+            key = created
+            return created
+        }
+    }
+    func deleteKey() throws { lock.withLock { key = nil } }
 }
 
 /// Holds the first engine's start back until the test opens it.

@@ -16,8 +16,8 @@ import Foundation
 /// `participant_tag`, record ids). Sources and timestamps stay plain, so ordering and per-source
 /// counts need no decryption. Nothing about the words of a message is stored, tagged or not: tags
 /// repeat with the words, so they would show word frequencies and which messages share a word.
-/// Keyword search runs on `KeywordIndex`, in memory only. (The settings file next to the store,
-/// `config.json`, is plain JSON, never-remember lists included.)
+/// Keyword search runs on `KeywordIndex`, in memory only. The settings file next to the store
+/// (`config.sealed`, never-remember lists included) is sealed with the same vault.
 ///
 /// `messages.indexed` is where a message stands with background indexing: 0 pending, 1 indexed,
 /// 2 set aside (it could not be indexed: `setAside`). "Pending" always means exactly 0.

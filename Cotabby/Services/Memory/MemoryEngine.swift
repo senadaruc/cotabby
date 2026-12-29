@@ -26,7 +26,25 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     struct Paths: Sendable {
         let dataDirectory: URL
         var store: URL { dataDirectory.appendingPathComponent("messages.sqlite") }
-        var configuration: URL { dataDirectory.appendingPathComponent("config.json") }
+        /// The settings, sealed with the store's vault.
+        var configuration: URL { dataDirectory.appendingPathComponent("config.sealed") }
+        /// The plain settings file earlier builds wrote. Only the one-time migration in
+        /// `loadConfiguration` reads it.
+        var legacyConfiguration: URL { dataDirectory.appendingPathComponent("config.json") }
+    }
+
+    /// How `loadConfiguration` came by the settings it returned, for the engine's log and status.
+    enum ConfigurationLoad: Equatable, Sendable {
+        /// Neither file exists.
+        case fresh
+        case sealed
+        /// The plain file was sealed and removed just now.
+        case migrated
+        /// The plain file is in use but could not be sealed; it stays, and the next launch tries again.
+        case migrationFailed
+        /// A settings file is there but cannot be opened or read. It is left as it is, and these are
+        /// stand-in defaults.
+        case unreadable
     }
 
     /// The scope of a suggestion's search.
@@ -138,7 +156,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         try FileManager.default.createDirectory(at: paths.dataDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         store = try MemoryStore(path: paths.store, vault: MemoryVault(rootKey: rootKey))
-        configurationValue = Self.loadConfiguration(paths.configuration)
+        // After the store: opening it proved the key, so a settings file this vault cannot open is
+        // not a matter of the Keychain having handed out the wrong one.
+        let loaded = Self.loadConfiguration(paths, vault: store.vault)
+        configurationValue = loaded.configuration
+        statusValue.settingsUnreadable = loaded.outcome == .unreadable
         statusValue.modelBytes = size
         statusValue.modelName = modelURL.deletingPathExtension().lastPathComponent
         // Set before the engine is shared: the store calls it before it removes or replaces rows.
@@ -146,6 +168,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         store.didSetAsideUnreadable = { [weak self] count in
             self?.log("set aside \(count) stored messages that could not be decrypted")
         }
+        logConfigurationLoad(loaded.outcome)
         let migration = store.openingMigration
         if !migration.rereadSources.isEmpty {
             log("record ids are keyed now: \(migration.legacyRecords) stored messages keep their rows and are renamed "
@@ -384,7 +407,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         // are stale from here on, and again once the purge below is done.
         bumpDataGeneration()
         defer { bumpDataGeneration() }
-        try Self.saveConfiguration(after, to: paths.configuration)
+        try Self.saveConfiguration(after, to: paths.configuration, vault: store.vault)
+        // An explicit change is what may replace an unreadable file; it is readable again now.
+        updateStatus { $0.settingsUnreadable = false }
         if after.privacy != before.privacy {
             try purgeForPrivacy()
         }
@@ -411,20 +436,88 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     /// The option naming a source's folder (the Documents Folder source).
     static let folderOption = "folder"
 
-    static func loadConfiguration(_ url: URL) -> MemoryConfiguration {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let data = try? Data(contentsOf: url),
-              let configuration = try? decoder.decode(MemoryConfiguration.self, from: data) else { return MemoryConfiguration() }
+    /// The one way the settings are read. A sealed file wins; without one, a plain file from an
+    /// earlier build is migrated (sealed, read back, compared, and only then removed, so a crash at
+    /// any point leaves at least one good copy). Never writes over a file it could not read.
+    static func loadConfiguration(_ paths: Paths, vault: MemoryVault) -> (configuration: MemoryConfiguration,
+                                                                          outcome: ConfigurationLoad) {
+        let sealed = paths.configuration
+        let plain = paths.legacyConfiguration
+        if FileManager.default.fileExists(atPath: sealed.path) {
+            guard let configuration = sealedConfiguration(sealed, vault: vault) else {
+                return (standInConfiguration, .unreadable)
+            }
+            // Left over from a migration cut short before its last step. A plain file that does not
+            // decode was never carried over, so it is not ours to remove.
+            if plainConfiguration(plain) != nil { try? FileManager.default.removeItem(at: plain) }
+            return (configuration, .sealed)
+        }
+        guard FileManager.default.fileExists(atPath: plain.path) else { return (MemoryConfiguration(), .fresh) }
+        guard let configuration = plainConfiguration(plain) else { return (standInConfiguration, .unreadable) }
+        do {
+            try saveConfiguration(configuration, to: sealed, vault: vault)
+            // On the disk, not only in the cache, before the other copy goes.
+            let handle = try FileHandle(forUpdating: sealed)
+            defer { try? handle.close() }
+            try handle.synchronize()
+            guard sealedConfiguration(sealed, vault: vault) == configuration else {
+                throw MemoryVault.VaultError.malformed
+            }
+            try FileManager.default.removeItem(at: plain)
+            return (configuration, .migrated)
+        } catch {
+            // A sealed file that does not read back would win over the good plain one next time.
+            if sealedConfiguration(sealed, vault: vault) != configuration {
+                try? FileManager.default.removeItem(at: sealed)
+            }
+            return (configuration, .migrationFailed)
+        }
+    }
+
+    /// The one way the settings are written: JSON, sealed, replaced atomically.
+    static func saveConfiguration(_ configuration: MemoryConfiguration, to url: URL, vault: MemoryVault) throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = [.sortedKeys]
+        try vault.sealData(encoder.encode(configuration)).write(to: url, options: .atomic)
+        chmod(url.path, 0o600)
+    }
+
+    /// Defaults that remove nothing. They stand in for settings that exist but cannot be read, and
+    /// the user may have asked to keep everything: the default retention limit would delete messages.
+    private static var standInConfiguration: MemoryConfiguration {
+        var configuration = MemoryConfiguration()
+        configuration.privacy.retentionDays = 0
         return configuration
     }
 
-    static func saveConfiguration(_ configuration: MemoryConfiguration, to url: URL) throws {
-        let encoder = JSONEncoder()
-        encoder.keyEncodingStrategy = .convertToSnakeCase
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(configuration).write(to: url, options: .atomic)
-        chmod(url.path, 0o600)
+    private static func sealedConfiguration(_ url: URL, vault: MemoryVault) -> MemoryConfiguration? {
+        guard let blob = try? Data(contentsOf: url), let data = try? vault.openData(blob) else { return nil }
+        return decodeConfiguration(data)
+    }
+
+    private static func plainConfiguration(_ url: URL) -> MemoryConfiguration? {
+        (try? Data(contentsOf: url)).flatMap(decodeConfiguration)
+    }
+
+    private static func decodeConfiguration(_ data: Data) -> MemoryConfiguration? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(MemoryConfiguration.self, from: data)
+    }
+
+    /// Says which case happened, never what the settings hold (they name people and conversations).
+    private func logConfigurationLoad(_ outcome: ConfigurationLoad) {
+        switch outcome {
+        case .fresh, .sealed: break
+        case .migrated: log("sealed the settings file earlier builds kept as plain text")
+        case .migrationFailed:
+            log("could not seal the plain settings file; using it as it is and trying again at the next launch")
+        case .unreadable:
+            CotabbyLogger.app.error(
+                "Memory: the saved settings cannot be read; the file is kept and defaults are in use for this run",
+                metadata: ["category": .string("memory")])
+        }
     }
 
     private var enabledSources: [String] {

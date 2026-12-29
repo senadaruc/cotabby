@@ -595,6 +595,7 @@
 		60D200255A026D2791A069BB /* SuggestionStateHelperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 081E05039D4CC2BE2EFCEAD4 /* SuggestionStateHelperTests.swift */; };
 		610650A14AC5E8EDDC81B4E9 /* PermissionReminderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 168A0DBF62BEF674B96CEBD2 /* PermissionReminderView.swift */; };
 		6147AB8372652B7730749011 /* WelcomePermissionStepView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F952E54538EF82D1B1E672D8 /* WelcomePermissionStepView.swift */; };
+		61722FC8C727518235BAAAEB /* MemoryConfigurationFileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119142C4EAB547DEBD642BC2 /* MemoryConfigurationFileTests.swift */; };
 		61932DE224F103A22C8E4EF7 /* MarkerSelectionSynthesizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9FD2044CDEA95EC02C9B2FE /* MarkerSelectionSynthesizer.swift */; };
 		61B199808DBC9AD485636DEE /* AutomaticCorrectionRevertMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CAA1C4FCE4108717DF701B3 /* AutomaticCorrectionRevertMemory.swift */; };
 		61B839008DA738C700D1F23D /* HxStoreFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A3192495C1289E32DF43D6 /* HxStoreFile.swift */; };
@@ -1596,6 +1597,7 @@
 		110BCAD18AFB2D446E5A607D /* ResourceUsageSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceUsageSummary.swift; sourceTree = "<group>"; };
 		110F737140F015E1A18E5A58 /* FocusSnapshotResolverLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSnapshotResolverLiveTests.swift; sourceTree = "<group>"; };
 		117EA192F58F04B960A667E1 /* TerminalCursorModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalCursorModels.swift; sourceTree = "<group>"; };
+		119142C4EAB547DEBD642BC2 /* MemoryConfigurationFileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryConfigurationFileTests.swift; sourceTree = "<group>"; };
 		11CF768650A90705FC0D2730 /* SuggestionTextColorCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionTextColorCodec.swift; sourceTree = "<group>"; };
 		11E579E2EE08B21D133D8E91 /* MemoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryStore.swift; sourceTree = "<group>"; };
 		12082948AEBC0DFE5ADC6961 /* SuggestionAvailabilityEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuggestionAvailabilityEvaluator.swift; sourceTree = "<group>"; };
@@ -3916,6 +3918,7 @@
 				BC20D7F5710FCA3C341343A6 /* FolderWalkGateTests.swift */,
 				E0038FBB180BC77611180DBC /* HxStoreScanCacheTests.swift */,
 				B67CE1A8965DD750CEA75A7E /* KeywordIndexTests.swift */,
+				119142C4EAB547DEBD642BC2 /* MemoryConfigurationFileTests.swift */,
 				0F94BBC148D0A593E2D9F2E5 /* MemoryEngineControllerTests.swift */,
 				24A622C8A5CAB20051D8FBBE /* MemoryEngineTests.swift */,
 				320B218A2C37137805949BBE /* MemoryHistoryReaderTests.swift */,
@@ -6700,6 +6703,7 @@
 				0C89AF5CF2114DF57DA794CF /* MailHeaderFieldDetectorTests.swift in Sources */,
 				16B7947BE8A7CBC7EFE917E1 /* MailReplyContextTests.swift in Sources */,
 				1B80604D77F1AF1DF96DDD45 /* MarkerSelectionSynthesizerTests.swift in Sources */,
+				61722FC8C727518235BAAAEB /* MemoryConfigurationFileTests.swift in Sources */,
 				4DAA674343B2930B961F0F56 /* MemoryEngineControllerTests.swift in Sources */,
 				1DDEE3E7FE12672BA84F84AB /* MemoryEngineTests.swift in Sources */,
 				AD7B90682918F36777218D00 /* MemoryHistoryReaderTests.swift in Sources */,

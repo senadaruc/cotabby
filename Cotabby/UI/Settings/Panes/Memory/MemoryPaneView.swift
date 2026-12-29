@@ -73,6 +73,12 @@ struct MemoryPaneView: View {
                 }
                 engineActions
                 FullDiskAccessRow(historySync: control.historySync)
+                if controller.status.settingsUnreadable {
+                    Text("Memory's saved settings could not be read, so defaults are in use and nothing is removed " +
+                         "automatically. Changing a setting replaces the saved file.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let error = control.lastError {
                     Text(error)
                         .font(.caption)
@@ -117,7 +123,8 @@ struct MemoryPaneView: View {
             .confirmationDialog("Delete the unreadable memory?", isPresented: $confirmingReset) {
                 Button("Delete Memory", role: .destructive) { controller.deleteMemoryData() }
             } message: {
-                Text("Your sources and settings stay; only the stored messages are deleted.")
+                Text("Only the stored messages are deleted. Settings saved with the lost key cannot be read either: " +
+                     "memory then starts with defaults.")
             }
         case .starting, .disabled, .paused:
             EmptyView()

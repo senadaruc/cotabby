@@ -3,8 +3,9 @@ import Foundation
 /// File overview:
 /// The values conversation memory's engine, its settings file and the Memory pane share.
 ///
-/// `MemoryConfiguration` is the user's memory settings, persisted as `config.json` in the memory
-/// data folder with snake_case keys (unknown keys are ignored and missing ones take their defaults,
+/// `MemoryConfiguration` is the user's memory settings, persisted as `config.sealed` in the memory
+/// data folder (JSON sealed with `MemoryVault`, since the never-remember lists name people and
+/// conversations) with snake_case keys (unknown keys are ignored and missing ones take their defaults,
 /// so a file written by another version still loads). The rest are read-only values the
 /// engine produces for the pane and for suggestions. Keeping them in one file makes a change to
 /// what memory exposes one reviewable diff.
@@ -239,6 +240,9 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     /// Whether tags of the messages' words, which earlier builds stored, are still in the store's
     /// file although their tables are gone (`MemoryStore.holdsOldWordTags`).
     var holdsOldWordTags = false
+    /// Whether the saved settings could not be read, so defaults stand in until one is changed
+    /// (`MemoryEngine.loadConfiguration`).
+    var settingsUnreadable = false
     /// The embedding model file.
     var modelBytes: Int64 = 0
     var modelName = ""
