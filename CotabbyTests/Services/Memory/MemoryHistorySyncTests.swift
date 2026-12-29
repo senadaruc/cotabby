@@ -55,6 +55,31 @@ final class MemoryHistorySyncTests: XCTestCase {
         XCTAssertNil(try storeStats(PagedReader.source).lastChecked, "a cancelled sync checked nothing through")
     }
 
+    func test_unreadableSettingsReadNothingAndMarkNothing() async throws {
+        let paths = MemoryEngine.Paths(dataDirectory: directory)
+        // The plain file switches the source on; the sealed one beside it cannot be opened.
+        try Data(#"{"sources": {"paged": {"enabled": true}}}"#.utf8).write(to: paths.legacyConfiguration)
+        try Data("not a sealed file".utf8).write(to: paths.configuration)
+        let engine = try MemoryEngine(
+            paths: paths, rootKey: SymmetricKey(data: Data(0..<32)), modelURL: directory.appendingPathComponent("none.gguf"),
+            conditions: {
+                EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
+                                                   userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
+            }
+        )
+        XCTAssertEqual(engine.configuration.enabledSourceIDs, [PagedReader.source])
+        let reader = PagedReader()
+        reader.releaseSecondPage()  // So a sync that does read fails the test instead of hanging it.
+        let sync = MemoryHistorySync(readers: [reader], engine: { engine }, isOnACPower: { true })
+
+        await sync.sync(PagedReader.source)
+
+        XCTAssertEqual(reader.pagesRead, 0)
+        XCTAssertNil(engine.cursor(source: PagedReader.source))
+        XCTAssertNil(try storeStats(PagedReader.source).lastChecked)
+        XCTAssertNotNil(sync.lastOutcome[PagedReader.source])
+    }
+
     func test_aSyncThatFindsNothingNewMarksTheSourceCheckedAndLeavesLastSync() async throws {
         let engine = try makeEngine()
         try engine.ingest(source: PagedReader.source, records: [], cursor: "1")

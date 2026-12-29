@@ -143,13 +143,48 @@ final class MemoryConfigurationFileTests: XCTestCase {
         let engine = try makeEngine()
         try engine.replaceUnreadableSettings()
         XCTAssertFalse(engine.status.settingsUnreadable)
-        assertIsTheFixture(engine.configuration)
         XCTAssertFalse(exists(paths.legacyConfiguration))
         XCTAssertEqual(try Data(contentsOf: paths.unreadableConfiguration), before)
         XCTAssertEqual(try mode(paths.unreadableConfiguration), 0o600)
         let next = MemoryEngine.loadConfiguration(paths, vault: vault)
         XCTAssertEqual(next.outcome, .sealed)
-        assertIsTheFixture(next.configuration)
+        XCTAssertEqual(next.configuration, engine.configuration)
+    }
+
+    /// The plain file may be older than the lost settings, so confirming the reset must neither
+    /// apply its retention limit nor switch its sources on.
+    func test_theResetKeepsTheListsDeletesNothingAndLeavesEverySourceOff() throws {
+        let first = try makeEngine()
+        try first.updateConfiguration {
+            $0.sources["apple_mail"] = MemorySourceSettings(enabled: true)
+            $0.privacy.retentionDays = 0
+        }
+        try first.ingest(source: "apple_mail", records: [record("from long ago", daysAgo: 800)], cursor: "1")
+        _ = try writeForeignSealedFile()
+        try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
+
+        let engine = try makeEngine()
+        XCTAssertEqual(engine.configuration.privacy.retentionDays, 90)
+        XCTAssertEqual(engine.configuration.enabledSourceIDs, ["apple_mail"])
+        try engine.replaceUnreadableSettings()
+
+        XCTAssertEqual(storedMessages(engine), 1)
+        XCTAssertEqual(engine.cursor(source: "apple_mail"), "1")
+        let configuration = engine.configuration
+        XCTAssertEqual(configuration.enabledSourceIDs, [])
+        XCTAssertEqual(configuration.privacy.retentionDays, 0)
+        XCTAssertEqual(configuration.privacy.excludedConversations, ["secret-chat@s.whatsapp.net"])
+        XCTAssertEqual(configuration.privacy.excludedParticipants, ["Bob Example"])
+        XCTAssertEqual(configuration.index.topK, 7)
+        XCTAssertEqual(configuration.answers.disabledApps, ["com.apple.mail"])
+        XCTAssertEqual(configuration.sources["apple_mail"]?.options, ["some_option": "a_value"])
+        XCTAssertEqual(configuration.sources["apple_mail"]?.answerSource, true)
+
+        // The next launch's purge applies the lists and no retention limit.
+        let next = try makeEngine(embedding: IdleEmbedder())
+        try next.start()
+        defer { next.stop() }
+        XCTAssertEqual(storedMessages(next), 1)
     }
 
     /// Wrong key or cut short, with nothing else to go by: writes are refused until the user starts
@@ -211,6 +246,7 @@ final class MemoryConfigurationFileTests: XCTestCase {
         XCTAssertFalse(exists(paths.configuration))
         try engine.replaceUnreadableSettings()
         XCTAssertEqual(try Data(contentsOf: paths.unreadableLegacyConfiguration), damaged)
+        XCTAssertEqual(try mode(paths.unreadableLegacyConfiguration), 0o600)
         XCTAssertEqual(MemoryEngine.loadConfiguration(paths, vault: vault).outcome, .sealed)
     }
 

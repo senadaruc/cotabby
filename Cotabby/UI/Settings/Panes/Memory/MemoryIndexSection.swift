@@ -83,7 +83,9 @@ struct MemoryIndexSection: View {
             .confirmationDialog("Delete all memory?", isPresented: $confirmingDeleteAll) {
                 Button("Delete All Memory", role: .destructive) { control.deleteAllMemory() }
             } message: {
-                Text("Removes every stored message and its index. Sources stay configured and can sync again.")
+                Text("Removes every stored message and its index. " + (control.settingsUnreadable
+                    ? "The settings file is not touched, and nothing syncs while it cannot be read."
+                    : "Sources stay configured and can sync again."))
             }
         }
     }
@@ -101,6 +103,7 @@ struct MemoryIndexSection: View {
                 Spacer()
                 Button("Re-index…") { confirmingRebuild = true }
                     .controlSize(.small)
+                    .disabled(control.settingsUnreadable)
             }
             if status.isIndexing, status.pendingMessages > 0 {
                 ProgressView()

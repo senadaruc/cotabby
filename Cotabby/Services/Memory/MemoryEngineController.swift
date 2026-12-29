@@ -225,8 +225,8 @@ final class MemoryEngineController: ObservableObject {
     /// once they are gone.
     ///
     /// Sealed settings whose key is lost hold `start` back (`rootKey`), so deleting is also where the
-    /// user agrees to a new key. The old file stays; the engine runs on defaults until a setting is
-    /// changed.
+    /// user agrees to a new key. The old file stays and cannot be opened with it: the engine starts
+    /// locked, writing and syncing nothing, until the user confirms the reset in the Memory pane.
     @discardableResult
     func deleteMemoryData() -> Task<Void, Never> {
         let stopping = stop()

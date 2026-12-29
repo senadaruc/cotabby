@@ -100,11 +100,7 @@ final class MemoryControlModel: ObservableObject {
 
     /// The user confirmed "Start with default settings" for settings that cannot be read.
     func startWithDefaultSettings() {
-        perform({ try $0.replaceUnreadableSettings() }, then: {
-            await self.refresh()
-            self.historySync.refreshReadiness()
-            await self.sync()
-        })
+        perform { try $0.replaceUnreadableSettings() }
     }
 
     /// Pointing a source at another folder makes the engine forget what it read from the old one;

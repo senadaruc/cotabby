@@ -107,12 +107,12 @@ struct MemoryPaneView: View {
             .confirmationDialog("Replace the unreadable settings?", isPresented: $confirmingDefaults) {
                 Button("Replace Settings", role: .destructive) { control.startWithDefaultSettings() }
             } message: {
-                Text("The saved settings, including the never-remember lists of people and conversations, cannot be " +
-                     "read and will be replaced. " + (status.plainSettingsInUse
-                        ? "The values of the older settings file, its lists included, are used instead of defaults."
-                        : "Every source is switched off, the lists start empty and messages are kept forever until " +
-                            "you change that. Add your lists again before switching a source on.") +
-                     " The unreadable file is kept in the memory folder.")
+                Text("The saved settings cannot be read and will be replaced. " + (status.plainSettingsInUse
+                        ? "The never-remember lists of people and conversations from the older settings file are kept. "
+                        : "There is no older settings file to read, so the never-remember lists of people and " +
+                            "conversations will be empty. ") +
+                     "Nothing stored is deleted. Every source is switched off and retention is \"keep forever\" " +
+                     "until you set them again. The unreadable file is kept in the memory folder.")
             }
         }
         if let leftover = status.plainSettingsLeftover {
@@ -152,7 +152,7 @@ struct MemoryPaneView: View {
                 Button("Delete Memory", role: .destructive) { controller.deleteMemoryData() }
             } message: {
                 Text("Only the stored messages are deleted. Settings saved with the lost key cannot be read either: " +
-                     "memory then starts with defaults.")
+                     "if there are any, memory stays locked until you replace them here.")
             }
         case .starting, .disabled, .paused:
             EmptyView()

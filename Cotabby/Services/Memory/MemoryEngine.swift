@@ -473,9 +473,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     static let folderOption = "folder"
 
     /// "Start with default settings", the one way out of unreadable settings, taken only when the
-    /// user confirms it. The unreadable file is kept under another name. The older plain file's
-    /// values are carried over when it can be read, since that keeps the never-remember lists;
-    /// otherwise the defaults are saved with no retention limit, so nothing stored is removed.
+    /// user confirms it. It never deletes a message and never starts reading: every source comes out
+    /// switched off and retention "keep forever", and no purge runs here. The older plain file, when
+    /// it can be read, gives the never-remember lists and the tuning values; it may be out of date, so
+    /// its retention limit and enabled sources are not trusted. The unreadable file is kept under
+    /// another name.
     func replaceUnreadableSettings() throws {
         writeLock.lock()
         defer { writeLock.unlock() }
@@ -484,25 +486,31 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         let sealed = paths.configuration
         let plain = paths.legacyConfiguration
         let carried = Self.plainConfiguration(plain)
-        let replacement = carried ?? Self.standInConfiguration
+        var replacement = carried ?? MemoryConfiguration()
+        replacement.privacy.retentionDays = 0
+        replacement.sources = replacement.sources.mapValues { settings in
+            var off = settings
+            off.enabled = false
+            return off
+        }
         let hadSealed = files.fileExists(atPath: sealed.path)
         if hadSealed {
             // Linked, not moved: with no `config.sealed` at all, a crash here would make the next
-            // launch a fresh start, with the default retention limit.
+            // launch a fresh start, with the default retention limit. Replacing an earlier copy is
+            // safe because `saveConfiguration` never puts a file that does not read back into
+            // `config.sealed`: what is there now is not a failed attempt of this reset.
             let aside = paths.unreadableConfiguration
             try? files.removeItem(at: aside)
             try files.linkItem(at: sealed, to: aside)
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: aside.path)
         }
         try Self.saveConfiguration(replacement, to: sealed, vault: store.vault)
-        guard Self.sealedConfiguration(sealed, vault: store.vault) == replacement else {
-            throw MemoryVault.VaultError.malformed
-        }
         var leftover: MemoryPlainSettingsLeftover?
         if carried != nil {
             leftover = Self.removePlainSettings(plain)
         } else if files.fileExists(atPath: plain.path) {
             // The damaged plain file was the unreadable one only if there was no sealed file.
+            try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plain.path)
             if hadSealed || rename(plain.path, paths.unreadableLegacyConfiguration.path) != 0 {
                 leftover = .unreadable
             }
@@ -519,7 +527,6 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             status.plainSettingsLeftover = leftover
         }
         log("replaced the unreadable settings file at the user's request")
-        try purgeForPrivacy()
         wakeIndexing()
     }
 
@@ -564,12 +571,14 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     }
 
     /// The one way the settings are written: JSON, sealed, replaced atomically. The temporary file is
-    /// private from its creation and on the disk before it takes the old one's place.
+    /// private from its creation, and on the disk and read back before it takes the old one's place,
+    /// so the settings file is only ever replaced by one that opens.
     static func saveConfiguration(_ configuration: MemoryConfiguration, to url: URL, vault: MemoryVault) throws {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys]
-        let blob = try vault.sealData(encoder.encode(configuration))
+        let json = try encoder.encode(configuration)
+        let blob = try vault.sealData(json)
         let temporary = url.appendingPathExtension("tmp")
         try? FileManager.default.removeItem(at: temporary)
         let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -579,6 +588,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             try handle.write(contentsOf: blob)
             try handle.synchronize()
             try handle.close()
+            guard try vault.openData(Data(contentsOf: temporary)) == json else { throw MemoryVault.VaultError.malformed }
             guard rename(temporary.path, url.path) == 0 else { throw posixError() }
         } catch {
             try? FileManager.default.removeItem(at: temporary)
