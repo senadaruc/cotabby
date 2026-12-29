@@ -619,15 +619,20 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                 let elapsed = Date().timeIntervalSince(runStarted)
                 let remaining = (try? store.unindexedCount(sources: sources)) ?? 0
                 let setAside = (try? store.setAsideCount(sources: sources)) ?? 0
+                // Read first, as in `refreshIndexStatus`: no index lock inside the status lock.
+                let passages = index.count
+                let vectorBytes = index.byteSize
+                let dimensions = index.dimensions
+                let databaseBytes = databaseBytes()
                 updateStatus { status in
                     status.pendingMessages = remaining
                     status.setAsideMessages = setAside
                     status.isIndexing = remaining > 0
-                    status.passages = self.index.count
-                    status.vectorBytes = self.index.byteSize
+                    status.passages = passages
+                    status.vectorBytes = vectorBytes
                     status.passagesPerSecond = elapsed > 1 ? Double(embeddedThisRun) / elapsed : status.passagesPerSecond
-                    status.dimensions = self.index.dimensions
-                    status.databaseBytes = self.databaseBytes()
+                    status.dimensions = dimensions
+                    status.databaseBytes = databaseBytes
                     status.activity = remaining > 0 ? "Indexing: \(remaining) messages to go" : "Up to date"
                 }
                 if failed || (embedded == 0 && remaining >= pending) {
