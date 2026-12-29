@@ -49,7 +49,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         /// A settings file is there but cannot be opened or read, and there is no plain one to go by:
         /// these are stand-in defaults.
         case unreadable
-        /// The sealed file cannot be opened; the older plain file can, and its values are in use.
+        /// The sealed file cannot be opened; the older plain file can, and stands in for it. Its
+        /// sources are not searched (`enabledSources`).
         case unreadableUsingPlain
 
         /// Either way nothing is written, stored or purged until the user resolves it.
@@ -496,7 +497,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     /// "Start with default settings", the one way out of unreadable settings, taken only when the
     /// user confirms it. It never deletes a message and never starts reading: every source comes out
-    /// switched off and retention "keep forever", and no purge runs here. The older plain file, when
+    /// switched off and retention "keep forever", and no purge runs here (the never-remember lists it
+    /// keeps are applied to what is stored at the next start, or when they next change). The older plain file, when
     /// it can be read, gives the never-remember lists and the tuning values; it may be out of date, so
     /// its retention limit and enabled sources are not trusted. The unreadable file is kept under
     /// another name.
@@ -679,8 +681,11 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         }
     }
 
+    /// The sources that may be searched and indexed. None while the settings are unreadable, even
+    /// when an older plain file stands in for them: it may have a source on that was switched off since.
     private var enabledSources: [String] {
-        configuration.enabledSourceIDs.filter { MemorySourceCatalog.descriptor($0) != nil }
+        let settings = configurationLock.withLock { settingsUnreadableValue ? nil : configurationValue }
+        return (settings?.enabledSourceIDs ?? []).filter { MemorySourceCatalog.descriptor($0) != nil }
     }
 
     // MARK: - Sources
@@ -1111,9 +1116,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         for (passage, vector) in zip(passages, vectors) where passage.message < whole && !setAside.contains(passage.message) {
             grouped[passage.message, default: []].append((passage.passageID, HalfPrecision.encode(vector)))
         }
-        try saveStep(messages.prefix(whole).enumerated().filter { !setAside.contains($0.offset) }
-            .map { (message: $0.element, passages: grouped[$0.offset] ?? []) })
-        return embedded
+        let isSaved = try saveStep(messages.prefix(whole).enumerated().filter { !setAside.contains($0.offset) }
+            .map { (message: $0.element, passages: grouped[$0.offset] ?? []) }, cutWith: settings)
+        return isSaved ? embedded : 0
     }
 
     /// Whether a failed passage call may be the fault of the texts it was given. A cancelled call or
@@ -1131,11 +1136,18 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     /// Stores a step's vectors and adds them to the index. Under `writeLock`, so a removal cannot
     /// fall between the two and leave the index holding a message the store no longer has.
+    ///
+    /// Saves nothing and returns false when passages are cut differently by now than `cutWith` says:
+    /// the change made every message pending, and saving these would mark them indexed with passages
+    /// of the old size for good. `updateConfiguration` changes both under the same lock.
     private func saveStep(
-        _ entries: [(message: MemoryStore.StoredMessage, passages: [(passageID: String, vector: [UInt16])])]
-    ) throws {
+        _ entries: [(message: MemoryStore.StoredMessage, passages: [(passageID: String, vector: [UInt16])])],
+        cutWith settings: MemoryIndexSettings
+    ) throws -> Bool {
         writeLock.lock()
         defer { writeLock.unlock() }
+        let current = configuration.index
+        guard current.chunkSize == settings.chunkSize, current.chunkOverlap == settings.chunkOverlap else { return false }
         // Only messages unchanged since they were read are saved (one edited during the step
         // stays pending).
         let saved = try store.saveIndexEntries(entries, model: modelIdentifier)
@@ -1146,6 +1158,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
                                          vector: $0.vector)
             }
         })
+        return true
     }
 
     /// How many of a step's messages (in order) have every passage embedded, when the first
@@ -1189,9 +1202,16 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         var hits = scopedHybrid(query: trimmed, conversations: own, topK: topK)
         var scopeName = "conversation"
         if hits.count < topK, !conversation.participants.isEmpty {
-            let related = ((try? store.conversationsSeenBy(
-                audience: conversation.participants, excluding: (conversation.source, ownKey)
-            )) ?? []).filter { enabled.contains($0.source) }
+            let people = Set(conversation.participants.map(ParticipantNormalizer.normalize))
+            let seenBy = (try? store.conversationsSeenBy(
+                audience: conversation.participants, excluding: (conversation.source, ownKey), sources: enabled, limit: nil
+            )) ?? []
+            // A chat contact can be known by a mail address. Mail then follows the same rule as for a
+            // mail being written: its stored people alone do not say who got it. Limited afterwards,
+            // as in `audienceSearch`.
+            let related = Array(seenBy.lazy.filter {
+                !Self.mailSources.contains($0.source) || self.isMail($0, exactlyWith: people)
+            }.prefix(MemoryStore.sameAudienceLimit))
             if !related.isEmpty {
                 let seen = Set(hits.map(\.recordId))
                 let extra = scopedHybrid(query: trimmed, conversations: related, topK: topK - hits.count)
@@ -1217,8 +1237,10 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         let enabled = Set(enabledSources)
         // Never a source that cannot answer (Calendar), whatever the caller passes.
         let allowedSources = enabled.intersection(sources.filter(MemorySourceCatalog.canAnswer))
-        let currentKey = currentConversation.map {
-            (source: $0.source, conversationKey: store.conversationKey(source: $0.source, conversationID: $0.conversationID))
+        let currentKey = currentConversation.flatMap {
+            enabled.contains($0.source)
+                ? (source: $0.source, conversationKey: store.conversationKey(source: $0.source, conversationID: $0.conversationID))
+                : nil
         }
         let hits = hybrid(
             query: question, task: .answerQuestion, topK: topK,
@@ -1229,7 +1251,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             ),
             keyword: {
                 var ids = self.keywordRecordIDs(query: question, sources: allowedSources, limit: topK * 3)
-                if let currentKey, enabled.contains(currentKey.source) {
+                if let currentKey {
                     ids += try self.keywordRecordIDs(query: question, conversations: [currentKey], limit: topK)
                 }
                 return ids.filter { !excludingRecordIDs.contains($0) }
@@ -1279,13 +1301,17 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         )) ?? []
         // Limited after the refusals, or old conversations that cannot be used would take the places
         // of ones that can. Lazy, so ids are decrypted only until there are enough.
-        let conversations = Array(seen.lazy.filter {
-            MailAudience.isConversation(
-                self.store.conversationName(source: $0.source, conversationKey: $0.conversationKey).id, exactlyWith: people
-            )
-        }.prefix(MemoryStore.sameAudienceLimit))
+        let conversations = Array(seen.lazy.filter { self.isMail($0, exactlyWith: people) }.prefix(MemoryStore.sameAudienceLimit))
         guard !conversations.isEmpty else { return [] }
         return scopedHybrid(query: query, conversations: conversations, topK: topK)
+    }
+
+    /// Whether a stored mail conversation's id says it was with exactly `people`
+    /// (`MailAudience.isConversation`). Decrypts the id.
+    private func isMail(_ conversation: (source: String, conversationKey: String), exactlyWith people: Set<String>) -> Bool {
+        MailAudience.isConversation(
+            store.conversationName(source: conversation.source, conversationKey: conversation.conversationKey).id, exactlyWith: people
+        )
     }
 
     /// The conversation a scope names: an exact id, or a title matched only within the app's

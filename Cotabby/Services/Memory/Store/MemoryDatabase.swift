@@ -175,6 +175,16 @@ nonisolated final class MemoryDatabase {
     /// An integer pragma such as `page_count`.
     func pragma(_ name: String) throws -> Int64 { try rows("PRAGMA \(name)").first?[name]?.int ?? 0 }
 
+    /// How many bytes at the end of every page this file leaves unused. Usually 0, but the SQLite of
+    /// macOS reserves 12 in the files it creates. No pragma reports it; the file header does (byte
+    /// 20), and this asks SQLite for what it read there.
+    func reservedBytesPerPage() throws -> Int64 {
+        var reserved: Int32 = -1  // Asks; 0 or more would set it.
+        guard sqlite3_file_control(handle, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserved) == SQLITE_OK,
+              reserved >= 0 else { throw DatabaseError(message: "the page layout is not known") }
+        return Int64(reserved)
+    }
+
     /// What one step of `scrubFreePages` overwrites, and so about what the log grows to.
     private static let scrubStepBytes: Int64 = 4_000_000
 
@@ -194,11 +204,13 @@ nonisolated final class MemoryDatabase {
         try execute("CREATE TABLE free_page_scrub (id INTEGER PRIMARY KEY, zeros BLOB NOT NULL)")
         let pageSize = try pragma("page_size")
         // A value's bytes beyond the first few hundred go to pages of their own, each holding a
-        // 4-byte link and the rest data. SQLite writes only what the value fills, so the last of
-        // them has to be full too, or a page taken over with old content would keep its end. By the
-        // file format that is so for a multiple of a page's data plus this minimum kept in the row.
-        let dataPerPage = pageSize - 4
-        let keptInRow = (pageSize - 12) * 32 / 255 - 23
+        // 4-byte link, the data, and at its end the bytes the file reserves. SQLite writes only what
+        // the value fills, so the last of them has to be full too, or a page taken over with old
+        // content would keep its end. By the file format that is so for a multiple of a page's data
+        // plus this minimum kept in the row; both count the page without its reserved bytes.
+        let usable = try pageSize - reservedBytesPerPage()
+        let dataPerPage = usable - 4
+        let keptInRow = (usable - 12) * 32 / 255 - 23
         let pagesPerStep = max(Self.scrubStepBytes / pageSize, 1)
         while case let free = try pragma("freelist_count"), free > 0 {
             // The last step takes every page that is left, and its row may add a page to the file.

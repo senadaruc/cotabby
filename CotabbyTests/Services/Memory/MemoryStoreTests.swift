@@ -422,6 +422,34 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertTrue(index.search(query: "Acme", sources: ["whatsapp"], limit: 5).isEmpty)
     }
 
+    /// Overwriting the free pages counts a page as SQLite does, without the bytes the file reserves
+    /// at its end (12 in files macOS creates): counted too large, every step would spill over into
+    /// more pages than are free and grow the file.
+    func test_scrubbingUsesExactlyTheFreePages() throws {
+        let path = directory.appendingPathComponent("scrub.sqlite").path
+        let marker = Data("old-word-tag".utf8)
+        do {
+            let database = try MemoryDatabase(path: path)
+            try database.execute("CREATE TABLE old (tag TEXT NOT NULL)")
+            try database.run("""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+                INSERT INTO old SELECT 'old-word-tag' || i FROM n
+                """)
+            try database.withoutSecureDelete { try database.run("DROP TABLE old") }
+            try database.checkpoint()
+            XCTAssertNotNil(try Data(contentsOf: URL(fileURLWithPath: path)).range(of: marker))
+        }
+        let header = try Data(contentsOf: URL(fileURLWithPath: path)).prefix(21)
+        let database = try MemoryDatabase(path: path)
+        XCTAssertEqual(try database.reservedBytesPerPage(), Int64(header[20]))
+        let pages = try database.pragma("page_count")
+        XCTAssertGreaterThan(try database.pragma("freelist_count"), 1000, "more than one step of them")
+        try database.scrubFreePages()
+        XCTAssertLessThanOrEqual(try database.pragma("page_count"), pages + 1)
+        XCTAssertEqual(try database.rows("PRAGMA integrity_check"), [["integrity_check": .text("ok")]])
+        XCTAssertNil(try Data(contentsOf: URL(fileURLWithPath: path)).range(of: marker))
+    }
+
     func test_nothingPersonalIsReadableOnDisk() throws {
         let store = try makeStore()
         let marker = "Zyxwvut-secret-plan"

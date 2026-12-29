@@ -98,8 +98,8 @@ struct MemoryPaneView: View {
         if status.settingsUnreadable {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Memory's saved settings, including the lists of people and conversations it must never remember, " +
-                     "cannot be read. Nothing new is remembered or removed, and settings cannot be changed." +
-                     (status.plainSettingsInUse ? " The older settings file is used in the meantime." : ""))
+                     "cannot be read. Until they are replaced, memory is not searched, nothing new is remembered or " +
+                     "removed, and settings cannot be changed.")
                     .font(.caption)
                     .foregroundStyle(.orange)
                 Button("Start with Default Settings…", role: .destructive) { confirmingDefaults = true }
@@ -108,10 +108,12 @@ struct MemoryPaneView: View {
                 Button("Replace Settings", role: .destructive) { control.startWithDefaultSettings() }
             } message: {
                 Text("The saved settings cannot be read and will be replaced. " + (status.plainSettingsInUse
-                        ? "The never-remember lists of people and conversations from the older settings file are kept. "
+                        ? "The never-remember lists of people and conversations from the older settings file are kept. " +
+                            "Nothing stored is deleted now; messages from the people and conversations on those lists " +
+                            "are removed the next time memory starts, as those lists always do. "
                         : "There is no older settings file to read, so the never-remember lists of people and " +
-                            "conversations will be empty. ") +
-                     "Nothing stored is deleted. Every source is switched off and retention is \"keep forever\" " +
+                            "conversations will be empty. Nothing stored is deleted. ") +
+                     "Every source is switched off and retention is \"keep forever\" " +
                      "until you set them again. The unreadable file is kept in the memory folder.")
             }
         }

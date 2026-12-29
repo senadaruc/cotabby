@@ -250,7 +250,8 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     /// Whether the saved settings could not be read: nothing is stored or removed and no setting can
     /// be changed until the user starts over (`MemoryEngine.replaceUnreadableSettings`).
     var settingsUnreadable = false
-    /// Whether, while unreadable, the values in use are the older plain file's.
+    /// Whether, while unreadable, an older plain file can be read: replacing the settings keeps its
+    /// never-remember lists.
     var plainSettingsInUse = false
     var plainSettingsLeftover: MemoryPlainSettingsLeftover?
     /// The embedding model file.

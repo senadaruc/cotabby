@@ -178,20 +178,24 @@ struct MemorySourcesSection: View {
         return (readiness.isReady, readiness.message)
     }
 
-    static func statsLabel(_ stats: MemorySource.Stats) -> String {
+    static func statsLabel(_ stats: MemorySource.Stats, now: Date = Date()) -> String {
         var parts = ["\(stats.messages) messages in \(stats.conversations) conversations"]
         if stats.pending > 0 { parts.append("\(stats.pending) waiting to be indexed") }
         // A store not checked since checks were recorded only knows when it last got something new.
         if let checked = stats.lastChecked {
-            parts.append("checked " + relativeTime(checked))
+            parts.append("checked " + relativeTime(checked, now: now))
         } else if let last = stats.lastSync {
-            parts.append("synced " + relativeTime(last))
+            parts.append("synced " + relativeTime(last, now: now))
         }
         return parts.joined(separator: " · ")
     }
 
-    private static func relativeTime(_ timestamp: Double) -> String {
-        RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: timestamp), relativeTo: Date())
+    /// Under a minute is "just now", and so is a time ahead of `now` (the clock was set back since):
+    /// the formatter would say "in 0 seconds".
+    private static func relativeTime(_ timestamp: Double, now: Date) -> String {
+        let date = Date(timeIntervalSince1970: timestamp)
+        guard now.timeIntervalSince(date) >= 60 else { return "just now" }
+        return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: now)
     }
 }
 

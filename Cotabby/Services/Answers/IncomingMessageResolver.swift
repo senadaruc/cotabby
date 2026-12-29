@@ -118,7 +118,11 @@ final class IncomingMessageResolver {
             }
         }
         // Freshly synced, so a second conversation with the same name is found too: ambiguous.
-        let found = engine.findConversations(title: scope.title, sources: scope.sources)
+        // Off the main actor, like the read below: the store has one lock, and a search decrypting a
+        // conversation (what searches do until the keyword index is built) can hold it for a while.
+        let found = await Task.detached(priority: .userInitiated) {
+            engine.findConversations(title: scope.title, sources: scope.sources)
+        }.value
         guard found.count == 1, let conversation = found.first else {
             Self.trace("title_matches", [
                 "title": scope.title, "matches": "\(found.count)", "sources": scope.sources.joined(separator: ",")

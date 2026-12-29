@@ -187,6 +187,73 @@ final class MemoryConfigurationFileTests: XCTestCase {
         XCTAssertEqual(storedMessages(next), 1)
     }
 
+    /// The lists the reset carries over delete nothing by themselves, as its dialog says; the next
+    /// start applies them.
+    func test_theResetLeavesMessagesOnTheKeptListsToTheNextStart() throws {
+        let first = try makeEngine()
+        try first.updateConfiguration {
+            $0.sources["apple_mail"] = MemorySourceSettings(enabled: true)
+            $0.privacy.retentionDays = 0
+        }
+        try first.ingest(source: "apple_mail", records: [
+            record("on the list", daysAgo: 1, in: "secret-chat@s.whatsapp.net"), record("not on it", daysAgo: 1)
+        ], cursor: "1")
+        _ = try writeForeignSealedFile()
+        try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
+
+        let engine = try makeEngine(embedding: IdleEmbedder())
+        try engine.start()
+        XCTAssertEqual(storedMessages(engine), 2, "nothing is purged while the settings are unreadable")
+        try engine.replaceUnreadableSettings()
+        XCTAssertEqual(engine.configuration.privacy.excludedConversations, ["secret-chat@s.whatsapp.net"])
+        XCTAssertEqual(storedMessages(engine), 2)
+        engine.stop()
+
+        let next = try makeEngine(embedding: IdleEmbedder())
+        try next.start()
+        defer { next.stop() }
+        XCTAssertEqual(storedMessages(next), 1)
+        XCTAssertEqual(next.latestMessages(source: "apple_mail", conversationID: "chat", limit: 5).map(\.text), ["not on it"])
+    }
+
+    /// The older plain file may have a source on that was switched off since, so no kind of search
+    /// uses its sources.
+    func test_unreadableSettingsSearchNothing() throws {
+        let first = try makeEngine()
+        try first.updateConfiguration {
+            $0.sources["apple_mail"] = MemorySourceSettings(enabled: true)
+            $0.privacy.retentionDays = 0
+        }
+        try first.ingest(source: "apple_mail", records: [record("the invoice", daysAgo: 1, in: "7|ayse@example.com")], cursor: "1")
+        var everything = MemoryEngine.Scope()
+        everything.global = true
+        var exact = MemoryEngine.Scope()
+        exact.conversation = ("apple_mail", "7|ayse@example.com")
+        XCTAssertEqual(first.search(query: "invoice", scope: exact).hits.count, 1)
+        _ = try writeForeignSealedFile()
+
+        for hasPlain in [true, false] {
+            if hasPlain {
+                try Data(plainJSON.utf8).write(to: paths.legacyConfiguration)
+            } else {
+                try FileManager.default.removeItem(at: paths.legacyConfiguration)
+            }
+            let engine = try makeEngine(embedding: IdleEmbedder())
+            XCTAssertEqual(engine.status.plainSettingsInUse, hasPlain)
+            XCTAssertEqual(engine.configuration.enabledSourceIDs, hasPlain ? ["apple_mail"] : [])
+            try engine.start()
+            defer { engine.stop() }
+            var next: Int64? = 0
+            while let rowID = next { next = try engine.addKeywordPage(after: rowID) }
+            XCTAssertTrue(engine.search(query: "invoice", scope: everything).hits.isEmpty)
+            XCTAssertTrue(engine.search(query: "invoice", scope: exact).hits.isEmpty)
+            XCTAssertTrue(engine.answerSearch(question: "invoice", sources: ["apple_mail"],
+                                              currentConversation: ("apple_mail", "7|ayse@example.com"), excludingRecordIDs: []).hits.isEmpty)
+            XCTAssertTrue(engine.findConversations(title: "Chat", sources: ["apple_mail"]).isEmpty)
+            XCTAssertTrue(engine.recentConversations(sources: ["apple_mail"], limit: 5).isEmpty)
+        }
+    }
+
     /// A never-remember entry whose save fails is not in force, does not look it, and is still a
     /// change when it is tried again.
     func test_aFailedSaveChangesNothingAndTheRetryPurges() throws {

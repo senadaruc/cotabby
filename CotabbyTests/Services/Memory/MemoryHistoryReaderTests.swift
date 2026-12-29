@@ -355,11 +355,8 @@ final class MemoryHistoryReaderTests: XCTestCase {
         let stranger = page.records[5]
         XCTAssertEqual(stranger.participants, ["mallory@example.org"])
         XCTAssertNotEqual(stranger.conversationID, page.records[0].conversationID)
-        func unthreaded(_ index: Int, _ id: Int) -> String {
-            MailAudience.conversationID(thread: "message-\(id)", people: Set(page.records[index].participants))
-        }
-        XCTAssertEqual(page.records[2].conversationID, unthreaded(2, 4), "no thread id (0) is never a shared bucket")
-        XCTAssertEqual(page.records[3].conversationID, unthreaded(3, 5), "nor is a missing one")
+        XCTAssertEqual(page.records[2].conversationID, "message-4|bob@example.org", "no thread id (0) is never a shared bucket")
+        XCTAssertEqual(page.records[3].conversationID, "message-5|carol@example.org", "nor is a missing one")
         XCTAssertTrue(page.hasMore, "New Outlook's store is read after the classic database")
         let (received, sent) = (page.records[0], page.records[1])
         XCTAssertEqual(received.conversationID, sent.conversationID)

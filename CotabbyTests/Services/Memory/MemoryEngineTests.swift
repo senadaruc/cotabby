@@ -301,6 +301,27 @@ final class MemoryEngineTests: XCTestCase {
         try await waitUntil("indexed") { engine.status.passages == 1 && engine.status.setAsideMessages == MemoryEngine.messagesPerStep }
     }
 
+    /// Passages cut differently while a step is being embedded: what the step holds is of the old
+    /// size, so it is dropped and its message is cut and embedded again.
+    func test_aStepCutWithTheOldPassageSizeIsNotSaved() async throws {
+        let embedder = HeldEmbedder()
+        let engine = try makeEngine(sources: ["whatsapp"], embedding: embedder)
+        try engine.updateConfiguration {
+            $0.index.chunkSize = 400
+            $0.index.chunkOverlap = 0
+        }
+        let long = Array(repeating: "word", count: 300).joined(separator: " ")
+        try engine.ingest(source: "whatsapp", records: [record("c1", long)], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("embedding") { embedder.calls == 1 }
+        try engine.updateConfiguration { $0.index.chunkSize = 64 }
+        embedder.release()
+        try await waitUntil("indexed again") { engine.status.passages > 0 && !engine.status.isIndexing }
+        XCTAssertEqual(engine.status.passages, 5, "two words of heading and 300 of text, 64 at a time")
+        XCTAssertEqual(engine.sources().first { $0.id == "whatsapp" }?.stats.pending, 0)
+    }
+
     // MARK: - Retention
 
     /// A message that passes the retention limit while the app runs leaves the store and the
@@ -576,11 +597,11 @@ final class MemoryEngineTests: XCTestCase {
         let engine = try makeEngine(sources: ["whatsapp", "apple_mail"])
         try buildKeywords(engine)
         try engine.ingest(source: "whatsapp", records: [
-            record("ayse-dm", "the invoice is paid", title: "Ayşe", participants: ["Ayşe"]),
+            record("ayse-dm", "the invoice is paid", sender: "ayse@example.com", title: "Ayşe", participants: ["ayse@example.com"]),
             record("can-dm", "the invoice is late", sender: "Can", title: "Can", participants: ["Can"]),
         ], cursor: nil)
         try engine.ingest(source: "apple_mail", records: [
-            record("thread", "invoice number 4417", title: "Invoice", participants: ["Ayşe"]),
+            mail("7|ayse@example.com", "invoice number 4417", ["ayse@example.com"]),
         ], cursor: nil)
 
         let own = engine.search(query: "invoice", scope: scope("Ayşe", ["whatsapp"]), topK: 1)
@@ -591,6 +612,30 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertEqual(widened.scope, "person")
         XCTAssertEqual(Set(widened.hits.map(\.text)), ["the invoice is paid", "invoice number 4417"],
                        "Ayşe's mail thread, never Can's chat")
+    }
+
+    /// A chat contact known by a mail address reaches only mail whose own id says it was with exactly
+    /// them: a bare id keeps the people of whichever mail had the number first. Refused conversations
+    /// take no places, and chats with the same person need no such id.
+    func test_aChatWidensOnlyIntoMailWhoseIDNamesThePerson() throws {
+        let engine = try makeEngine(sources: ["whatsapp", "teams", "apple_mail", "outlook"])
+        let ayse = "ayse@example.com"
+        let old = Date().addingTimeInterval(-3600)
+        try engine.ingest(source: "whatsapp", records: [record("dm", "the invoice is paid", sender: ayse, title: "Ayşe")], cursor: nil)
+        try engine.ingest(source: "teams", records: [record("work", "the invoice from work", sender: ayse, at: old)], cursor: nil)
+        try engine.ingest(source: "outlook", records: [mail("message-9", "invoice under a bare id", [ayse])], cursor: nil)
+        try engine.ingest(source: "apple_mail", records: (1...MemoryStore.sameAudienceLimit).map {
+            mail("\($0)", "invoice \($0) of an earlier build", [ayse])
+        } + [
+            record("message-10|\(ayse)", "invoice for ayse", participants: [ayse], at: old, subject: "Invoice"),
+            mail("11|\(ayse),can@example.com", "invoice for both", [ayse, "can@example.com"])
+        ], cursor: nil)
+        for built in [false, true] {
+            if built { try buildKeywords(engine) }
+            let result = engine.search(query: "invoice", scope: scope("Ayşe", ["whatsapp"]), topK: 20)
+            XCTAssertEqual(result.scope, "person")
+            XCTAssertEqual(Set(result.hits.map(\.text)), ["the invoice is paid", "the invoice from work", "invoice for ayse"])
+        }
     }
 
     func test_unknownAmbiguousOrForeignAppTitlesFindNothing() throws {
@@ -1004,6 +1049,29 @@ private final class FakeEmbedder: PassageEmbedding, @unchecked Sendable {
             lock.withLock { failureCount += 1 }
             throw error
         }
+        return texts.map { _ in [1, 0, 0, 0] }
+    }
+}
+
+/// A model whose first call waits until the test releases it.
+private final class HeldEmbedder: PassageEmbedding, @unchecked Sendable {
+    private let gate = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var callCount = 0
+
+    var calls: Int { lock.withLock { callCount } }
+    func release() { gate.signal() }
+
+    func load(modelPath: String) throws {}
+    func unload() {}
+    func embedQuery(_ text: String, task: EmbeddingCore.QueryTask) throws -> [Float] { [1, 0, 0, 0] }
+
+    func embedPassages(_ texts: [String]) throws -> [[Float]] {
+        let call = lock.withLock { () -> Int in
+            callCount += 1
+            return callCount
+        }
+        if call == 1 { gate.wait() }
         return texts.map { _ in [1, 0, 0, 0] }
     }
 }
