@@ -73,10 +73,12 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// What opening this store migrated, for the engine's log: the sources whose cursors were reset
     /// for a one-time re-read, and how many rows had legacy record ids then.
     private(set) var openingMigration = LegacyMigration(rereadSources: [], legacyRecords: 0)
-    /// What opening this store did about the keyword tables of earlier builds, for the engine's log.
+    /// What was done about the keyword tables of earlier builds: when opening this store, for the
+    /// engine's log, and by a later `reclaimSpace` (`holdsOldWordTags`).
     private(set) var keywordTableRemoval = KeywordTableRemoval.nothingToDo
 
-    init(path: URL, vault: MemoryVault) throws {
+    /// `availableCapacity` is a parameter so tests can fill the disk.
+    init(path: URL, vault: MemoryVault, availableCapacity: (URL) -> Int64? = MemoryStore.availableCapacity) throws {
         self.vault = vault
         try FileManager.default.createDirectory(
             at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -86,7 +88,7 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         try migratePlaintextSchema()
         try database.execute(Self.schema)
         try checkKey()
-        try removeKeywordTablesOnce()
+        try removeKeywordTablesOnce(availableCapacity: availableCapacity)
         try switchToNativeEngineOnce()
         try migrateLegacyRecordsOnce()
     }
@@ -176,75 +178,125 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         }
     }
 
-    /// What opening found of the keyword tables earlier builds kept.
+    /// What became of the keyword tables earlier builds kept.
     enum KeywordTableRemoval: Equatable, Sendable {
         case nothingToDo
         /// They are gone and their space was given back to the disk.
         case reclaimedSpace
-        /// They are gone, but the file is still as large as before; the next open tries again.
+        /// They are gone and overwritten, but the file is still as large as before; the next open
+        /// tries again.
         case spaceNotReclaimed(reason: String)
+        /// The tables are gone, but their bytes (a tag per word) are still in the file's free pages:
+        /// neither the VACUUM nor overwriting them worked. The next open tries both again.
+        case tagsRemain(reason: String, scrubFailure: String)
+    }
+
+    /// Whether tags of the messages' words, as earlier builds stored them, can still be read in the
+    /// file (`KeywordTableRemoval.tagsRemain`).
+    var holdsOldWordTags: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if case .tagsRemain = keywordTableRemoval { return true }
+        return false
     }
 
     /// Drops the keyword tables of earlier builds (`terms`: an HMAC tag per word per message;
     /// `term_documents`) and gives their space back, which was most of the file. Keywords live in
     /// memory now (`KeywordIndex`); nothing else in the store is touched.
     ///
-    /// In two steps, each safe to be interrupted. The drop, its mark (`keyword_index`) and the note
+    /// In steps, each safe to be interrupted. The drop, its mark (`keyword_index`) and the note
     /// that space is still to be reclaimed (`vacuum_pending`) are one transaction, so either all of
     /// it happened or none. The VACUUM cannot be part of a transaction and may fail, most likely for
-    /// want of free disk; the note stays until one succeeds, and the store works meanwhile.
+    /// want of free disk; the note stays until one succeeds, and the store works meanwhile. For that
+    /// time `finishKeywordTableRemoval` overwrites what the tables left.
     ///
     /// The tables are looked for even when the mark is there: an earlier build that opened this
     /// store since (the user went back to it) has created and filled them again.
-    private func removeKeywordTablesOnce() throws {
+    private func removeKeywordTablesOnce(availableCapacity: (URL) -> Int64?) throws {
         let tables = try database.rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('terms', 'term_documents')")
-        let isMarked = !(try database.rows("SELECT 1 FROM meta WHERE key = 'keyword_index'")).isEmpty
-        if !tables.isEmpty || !isMarked {
+        if try !tables.isEmpty || !hasMark("keyword_index") {
             // Secure deletion would write zeros over every page the tables leave, gigabytes of
             // them, just before the VACUUM below throws those pages away.
             try database.withoutSecureDelete {
                 try database.transaction {
                     try database.run("DROP TABLE IF EXISTS terms")  // Its index goes with it.
                     try database.run("DROP TABLE IF EXISTS term_documents")
-                    try database.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('keyword_index', ?)", [.blob(Data("memory-1".utf8))])
+                    try setMark("keyword_index", "memory-1")
                     if !tables.isEmpty {
-                        try database.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', ?)", [.blob(Data("1".utf8))])
+                        try setMark("vacuum_pending", "1")
+                        try database.run("DELETE FROM meta WHERE key = 'scrubbed'")  // These pages are not.
                     }
                 }
             }
         }
-        guard !(try database.rows("SELECT 1 FROM meta WHERE key = 'vacuum_pending'")).isEmpty else { return }
+        guard try hasMark("vacuum_pending") else { return }
         // Only the VACUUM's own failure is tolerated; secure deletion not coming back on is not.
         let vacuum = try database.withoutSecureDelete {
             Result {
-                try requireSpaceForVacuum()
+                try database.run("DROP TABLE IF EXISTS free_page_scrub")  // Or its zeros would be kept.
+                try requireSpaceForVacuum(availableCapacity)
                 try database.execute("VACUUM")
             }
         }
+        try finishKeywordTableRemoval(after: vacuum)
+    }
+
+    /// Records how a VACUUM of a store with `vacuum_pending` went. When it was skipped or failed,
+    /// overwrites the free pages, once (`scrubbed`): until then they still hold the old tags, which
+    /// no later deletion would reach.
+    private func finishKeywordTableRemoval(after vacuum: Result<Void, Error>) throws {
         // The rewritten pages are in the write-ahead log until this folds them into the database
-        // file and cuts both to size. After a failure too: one that ran out of disk may have left a
-        // log as large as what it had written.
-        try? database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        switch vacuum {
-        case .success:
-            try database.run("DELETE FROM meta WHERE key = 'vacuum_pending'")
+        // file and cuts both to size; before that the old pages are still in the file. After a
+        // failure too: a VACUUM that ran out of disk may have left a large log.
+        let checkpoint = Result { try database.checkpoint() }
+        do {
+            try vacuum.get()
+            try checkpoint.get()
+            // If the marks stay, the next open does one VACUUM too many; no reason to fail this one.
+            try? database.run("DELETE FROM meta WHERE key IN ('vacuum_pending', 'scrubbed')")
             keywordTableRemoval = .reclaimedSpace
-        case .failure(let error):
-            keywordTableRemoval = .spaceNotReclaimed(reason: error.localizedDescription)
+        } catch {
+            let reason = error.localizedDescription
+            do {
+                if try !hasMark("scrubbed") {
+                    try database.scrubFreePages()
+                    try setMark("scrubbed", "1")
+                }
+                keywordTableRemoval = .spaceNotReclaimed(reason: reason)
+            } catch {
+                keywordTableRemoval = .tagsRemain(reason: reason, scrubFailure: error.localizedDescription)
+            }
+            // The scrub turns secure deletion off for its drops, and its failures are tolerated
+            // here. This one is not: throws if it cannot be turned on.
+            try database.execute("PRAGMA secure_delete = ON")
         }
+    }
+
+    private func hasMark(_ key: String) throws -> Bool {
+        !(try database.rows("SELECT 1 FROM meta WHERE key = ?", [.text(key)])).isEmpty
+    }
+
+    private func setMark(_ key: String, _ value: String) throws {
+        try database.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [.text(key), .blob(Data(value.utf8))])
     }
 
     /// Throws when the disk lacks room for a VACUUM, rather than let it fill the disk to find out,
     /// at every launch. It writes the kept pages twice before the file shrinks: to a temporary
-    /// database, then to the write-ahead log.
-    private func requireSpaceForVacuum() throws {
-        func pragma(_ name: String) throws -> Int64 { try database.rows("PRAGMA \(name)").first?[name]?.int ?? 0 }
-        let needed = try (pragma("page_count") - pragma("freelist_count")) * pragma("page_size") * 2
-        let folder = URL(fileURLWithPath: database.path).deletingLastPathComponent()
-        guard let available = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            .volumeAvailableCapacityForImportantUsage, available > 0, available < needed else { return }
+    /// database, then to the write-ahead log. When the room is not known, the VACUUM is tried.
+    private func requireSpaceForVacuum(_ availableCapacity: (URL) -> Int64?) throws {
+        let needed = try (database.pragma("page_count") - database.pragma("freelist_count")) * database.pragma("page_size") * 2
+        guard let available = availableCapacity(URL(fileURLWithPath: database.path).deletingLastPathComponent()),
+              available < needed else { return }
         throw MemoryDatabase.DatabaseError(message: "it needs \(needed / 1_000_000) MB of free disk space and "
             + "\(available / 1_000_000) MB are available")
+    }
+
+    /// The bytes free for the user's files on a folder's volume, nil when it cannot say (some
+    /// volumes answer 0).
+    static func availableCapacity(at folder: URL) -> Int64? {
+        let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let available = values?.volumeAvailableCapacityForImportantUsage, available > 0 else { return nil }
+        return available
     }
 
     private func checkKey() throws {
@@ -715,9 +767,11 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     }
 
     /// Deletes every message, vector, cursor and conversation. Their bytes are zeroed as they go
-    /// (`secure_delete`); the file keeps its size until `reclaimSpace`. Two calls, because the
-    /// second can fail after the first has already taken effect, and what is in memory must follow
-    /// the first.
+    /// (`secure_delete`); the file keeps its size until `reclaimSpace`. What is not zeroed here is
+    /// what earlier builds' keyword tables left in free pages: opening the store removed or
+    /// overwrote that, or `holdsOldWordTags` says it could not and `reclaimSpace` tries again. Two
+    /// calls, because the second can fail after the first has already taken effect, and what is in
+    /// memory must follow the first.
     func deleteEverything() throws {
         lock.lock()
         defer { lock.unlock() }
@@ -730,11 +784,14 @@ nonisolated final class MemoryStore: @unchecked Sendable {
         conversationNames.removeAll()
     }
 
-    /// Rewrites the file without its free pages.
+    /// Rewrites the file without its free pages. That also finishes a keyword table removal that
+    /// opening could not, or at least tries its scrub again.
     func reclaimSpace() throws {
         lock.lock()
         defer { lock.unlock() }
-        try database.execute("VACUUM")
+        let vacuum = Result { try database.execute("VACUUM") }
+        if (try? hasMark("vacuum_pending")) == true { try finishKeywordTableRemoval(after: vacuum) }
+        try vacuum.get()
     }
 
     func setCursor(_ cursor: String, source: String) throws {

@@ -157,6 +157,13 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             log("removed the keyword tables earlier builds kept on disk; the store is \(databaseBytes() / 1_000_000) MB now")
         case .spaceNotReclaimed(let reason):
             log("removed the keyword tables earlier builds kept on disk, but could not shrink the store yet: \(reason)")
+        case .tagsRemain(let reason, let scrubFailure):
+            statusValue.holdsOldWordTags = true
+            CotabbyLogger.app.error(
+                """
+                Memory: the word tags earlier builds kept are still in the store's file. It could not be shrunk \
+                (\(reason)) nor its free pages overwritten (\(scrubFailure)); the next launch tries again
+                """, metadata: ["category": .string("memory")])
         }
     }
 
@@ -336,7 +343,9 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         let dimensions = index.dimensions
         let keywordBytes = keywords.byteSize
         let databaseBytes = databaseBytes()
+        let holdsOldWordTags = store.holdsOldWordTags
         updateStatus { status in
+            status.holdsOldWordTags = holdsOldWordTags
             status.passages = passages
             status.vectorBytes = vectorBytes
             status.dimensions = dimensions

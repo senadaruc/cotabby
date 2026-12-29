@@ -36,8 +36,9 @@ final class MemoryLegacyMigrationTests: XCTestCase {
 
     private var storeURL: URL { directory.appendingPathComponent("messages.sqlite") }
 
-    private func openStore() throws -> MemoryStore {
-        try MemoryStore(path: storeURL, vault: MemoryVault(rootKey: key))
+    /// `availableCapacity` is the free disk space the store is told of; plenty unless given.
+    private func openStore(availableCapacity: Int64? = .max) throws -> MemoryStore {
+        try MemoryStore(path: storeURL, vault: MemoryVault(rootKey: key), availableCapacity: { _ in availableCapacity })
     }
 
     private func record(
@@ -167,6 +168,31 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         XCTAssertEqual(try database.count("SELECT COUNT(*) FROM meta WHERE key = 'vacuum_pending'"), pending, file: file, line: line)
     }
 
+    /// Whether a tag of the old tables can be read in the store's files, as someone holding them could.
+    private func holdsOldTags() -> Bool {
+        ["", "-wal"].contains { suffix in
+            FileManager.default.contents(atPath: storeURL.path + suffix)?.range(of: Data("oldtermtag".utf8)) != nil
+        }
+    }
+
+    private func openEngine() throws -> MemoryEngine {
+        try MemoryEngine(
+            paths: MemoryEngine.Paths(dataDirectory: directory), rootKey: key,
+            modelURL: directory.appendingPathComponent("none.gguf"),
+            conditions: {
+                EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
+                                                   userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
+            },
+            embedding: StillEmbedder()
+        )
+    }
+
+    private func assertIntact(_ before: [String: String], file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try contents(), before, file: file, line: line)
+        let check = try MemoryDatabase(path: storeURL.path).rows("PRAGMA integrity_check")
+        XCTAssertEqual(check, [["integrity_check": .text("ok")]], file: file, line: line)
+    }
+
     private func fileSize() throws -> Int {
         try XCTUnwrap(FileManager.default.attributesOfItem(atPath: storeURL.path)[.size] as? Int)
     }
@@ -203,10 +229,7 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         try assertNoKeywordTables(pending: 0)
         XCTAssertEqual(try contents(), before)
         XCTAssertLessThan(try fileSize(), sizeBefore / 4, "the space is given back")
-        for suffix in ["", "-wal"] {
-            guard let data = FileManager.default.contents(atPath: storeURL.path + suffix) else { continue }
-            XCTAssertNil(data.range(of: Data("oldtermtag".utf8)), "a tag is left in the store\(suffix)")
-        }
+        XCTAssertFalse(holdsOldTags())
 
         XCTAssertEqual(try openStore().keywordTableRemoval, .nothingToDo, "opening again is a no-op")
         XCTAssertEqual(try contents(), before)
@@ -233,24 +256,120 @@ final class MemoryLegacyMigrationTests: XCTestCase {
         XCTAssertEqual(try openStore().keywordTableRemoval, .nothingToDo)
     }
 
-    /// A VACUUM that fails leaves a store that opens and works; the next open tries again.
+    /// A VACUUM that fails leaves a store that opens and works, without the old tags in its free
+    /// pages; the next open tries again.
     func test_aFailedVacuumDoesNotKeepTheStoreFromOpening() throws {
         try writeStoreWithKeywordTables()
         let before = try contents()
+        let sizeBefore = try fileSize()
+        XCTAssertTrue(holdsOldTags())
         let database = try RawDatabase(storeURL)
         try database.makeVacuumFail()
         for _ in 0..<2 {
             let store = try openStore()
             guard case .spaceNotReclaimed(let reason) = store.keywordTableRemoval else { return XCTFail("the VACUUM should have failed") }
             XCTAssertTrue(reason.contains(RawDatabase.functionName), reason)
+            XCTAssertFalse(store.holdsOldWordTags)
+            XCTAssertFalse(holdsOldTags())
             try assertNoKeywordTables(pending: 1)
             XCTAssertEqual(try contents(), before)
+            XCTAssertLessThan(try fileSize(), sizeBefore + 100_000, "overwriting the free pages does not grow the file")
         }
         try database.letVacuumSucceed()
         database.close()
         XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
         try assertNoKeywordTables(pending: 0)
         XCTAssertEqual(try contents(), before)
+    }
+
+    /// Without room for a VACUUM none is tried: the tables go, their bytes are overwritten once, and
+    /// the space is given back by the first open that has room.
+    func test_withTooLittleDiskSpaceTheTagsAreOverwrittenAndTheVacuumWaits() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        let sizeBefore = try fileSize()
+        guard case .spaceNotReclaimed(let reason) = try openStore(availableCapacity: 1).keywordTableRemoval else {
+            return XCTFail("there was no room for a VACUUM")
+        }
+        XCTAssertTrue(reason.contains("free disk space"), reason)
+        XCTAssertFalse(holdsOldTags())
+        try assertNoKeywordTables(pending: 1)
+        try assertIntact(before)
+        XCTAssertGreaterThanOrEqual(try fileSize(), sizeBefore, "not shrunk")
+
+        let scrubbed = try Data(contentsOf: storeURL)
+        guard case .spaceNotReclaimed = try openStore(availableCapacity: 1).keywordTableRemoval else { return XCTFail("still no room") }
+        XCTAssertEqual(try Data(contentsOf: storeURL), scrubbed, "overwritten once, not at every open")
+
+        XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
+        try assertNoKeywordTables(pending: 0)
+        try assertIntact(before)
+        XCTAssertLessThan(try fileSize(), sizeBefore / 4)
+    }
+
+    /// A volume that does not say how much is free gets its VACUUM tried.
+    func test_withUnknownDiskSpaceTheVacuumIsTried() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        XCTAssertEqual(try openStore(availableCapacity: nil).keywordTableRemoval, .reclaimedSpace)
+        try assertNoKeywordTables(pending: 0)
+        try assertIntact(before)
+    }
+
+    /// Stopped while the free pages were being overwritten: the scratch table is there and the mark
+    /// is not. The next open starts over and finishes, with or without room for a VACUUM.
+    func test_anInterruptedOverwriteIsFinishedAtTheNextOpen() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        do {
+            let database = try RawDatabase(storeURL)
+            defer { database.close() }
+            try database.exec("PRAGMA secure_delete = OFF")
+            try database.exec("""
+                BEGIN; DROP TABLE terms; DROP TABLE term_documents;
+                INSERT INTO meta(key, value) VALUES ('keyword_index', x'00'), ('vacuum_pending', x'31'); COMMIT;
+                CREATE TABLE free_page_scrub (id INTEGER PRIMARY KEY, zeros BLOB NOT NULL);
+                INSERT INTO free_page_scrub(zeros) VALUES (zeroblob(200000));
+                PRAGMA wal_checkpoint(TRUNCATE);
+                """)
+        }
+        XCTAssertTrue(holdsOldTags())
+        guard case .spaceNotReclaimed = try openStore(availableCapacity: 1).keywordTableRemoval else { return XCTFail("no room") }
+        XCTAssertFalse(holdsOldTags())
+        try assertNoKeywordTables(pending: 1)
+        do {
+            let database = try RawDatabase(storeURL)
+            defer { database.close() }
+            XCTAssertEqual(try database.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'free_page_scrub'"), 0)
+            XCTAssertEqual(try database.count("SELECT COUNT(*) FROM meta WHERE key = 'scrubbed'"), 1)
+        }
+        try assertIntact(before)
+        XCTAssertEqual(try openStore().keywordTableRemoval, .reclaimedSpace)
+        try assertIntact(before)
+    }
+
+    /// While another connection reads an older state of the store, nothing in its file can be
+    /// replaced: neither the VACUUM nor the overwriting takes effect, and the store says so instead
+    /// of taking either for done. (Each waits out SQLite's five-second busy timeout.)
+    func test_tagsThatCannotBeRemovedAreReportedAndTriedAgain() throws {
+        try writeStoreWithKeywordTables()
+        let before = try contents()
+        let reader = try RawDatabase(storeURL)
+        try reader.exec("BEGIN; SELECT COUNT(*) FROM terms")
+        let engine = try openEngine()
+        XCTAssertTrue(engine.status.holdsOldWordTags, "for the pane")
+        XCTAssertTrue(holdsOldTags())
+        try assertNoKeywordTables(pending: 1)
+        XCTAssertEqual(try contents(), before)
+        try reader.exec("COMMIT")
+        reader.close()
+
+        // "Delete All" shrinks the file too, and so finishes the removal without a relaunch.
+        try engine.deleteEverything()
+        XCTAssertFalse(engine.status.holdsOldWordTags)
+        XCTAssertFalse(holdsOldTags())
+        try assertNoKeywordTables(pending: 0)
+        try assertIntact(try contents())
     }
 
     /// Going back to an earlier build creates and fills the tables again; coming forward drops them
@@ -277,15 +396,7 @@ final class MemoryLegacyMigrationTests: XCTestCase {
     /// When the file cannot be shrunk, "Delete All" still empties memory: the error is reported, but
     /// the indexes and the caches' generation follow what was deleted.
     func test_deletingEverythingEmptiesTheIndexesEvenWhenTheVacuumFails() throws {
-        let engine = try MemoryEngine(
-            paths: MemoryEngine.Paths(dataDirectory: directory), rootKey: key,
-            modelURL: directory.appendingPathComponent("none.gguf"),
-            conditions: {
-                EmbeddingSchedulePolicy.Conditions(isOnACPower: true, isLowPowerMode: false, thermalState: .nominal,
-                                                   userIdleSeconds: 60, isGenerating: false, pendingPassages: 0)
-            },
-            embedding: StillEmbedder()
-        )
+        let engine = try openEngine()
         try engine.updateConfiguration { $0.sources["teams"] = MemorySourceSettings(enabled: true) }
         do {
             // One message with a vector, so that loading the engine puts something in both indexes.

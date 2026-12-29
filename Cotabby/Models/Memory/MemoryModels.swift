@@ -236,6 +236,9 @@ nonisolated struct MemoryEngineStatus: Equatable, Sendable {
     var queryEmbeddingLatency = MemoryLatencyStats()
     /// The encrypted store on disk, its write-ahead log included.
     var databaseBytes: Int64 = 0
+    /// Whether tags of the messages' words, which earlier builds stored, are still in the store's
+    /// file although their tables are gone (`MemoryStore.holdsOldWordTags`).
+    var holdsOldWordTags = false
     /// The embedding model file.
     var modelBytes: Int64 = 0
     var modelName = ""

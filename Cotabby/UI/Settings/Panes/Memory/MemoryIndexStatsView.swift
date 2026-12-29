@@ -18,6 +18,9 @@ struct MemoryIndexStatsView: View {
             row("Searchable", searchable)
             if status.setAsideMessages > 0 { row("Not indexed", notIndexed) }
             row("On disk", "Database \(Self.bytes(status.databaseBytes)) · Model \(Self.bytes(status.modelBytes))")
+            if status.holdsOldWordTags {
+                row("Old word tags", "Still in the database file from an earlier version; removing them is tried again at the next launch.")
+            }
             row("In RAM", inMemory)
             row("Search", latency(status.searchLatency, noun: "searches"))
             row("Query embedding", latency(status.queryEmbeddingLatency, noun: "queries"))

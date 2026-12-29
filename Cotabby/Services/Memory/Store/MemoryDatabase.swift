@@ -151,14 +151,68 @@ nonisolated final class MemoryDatabase {
 
     /// Runs `body` with secure deletion off: freed pages are only marked free, not overwritten with
     /// zeros (documented for `PRAGMA secure_delete`; without it SQLite does not even write a freed
-    /// page back). Only for work whose freed pages a VACUUM then discards. Secure deletion is on
-    /// again however `body` ends; if it cannot be, this throws, because a connection without it
-    /// would leave the bytes of later deletions on disk.
+    /// page back). Only for work whose freed pages a VACUUM then discards or `scrubFreePages` then
+    /// overwrites, or that hold zeros already. Secure deletion is on again however `body` ends; if it
+    /// cannot be, this throws, because a connection without it would leave the bytes of later
+    /// deletions on disk.
+    @discardableResult
     func withoutSecureDelete<T>(_ body: () throws -> T) throws -> T {
         try execute("PRAGMA secure_delete = OFF")
         let result = Result { try body() }
         try execute("PRAGMA secure_delete = ON")
         return try result.get()
+    }
+
+    /// Folds the write-ahead log into the database file and cuts it to nothing. Throws when another
+    /// connection keeps that from finishing: SQLite reports it in the row the pragma returns, not as
+    /// an error, and until it is done the file still holds what the log replaces.
+    func checkpoint() throws {
+        guard try rows("PRAGMA wal_checkpoint(TRUNCATE)").first?["busy"]?.int == 0 else {
+            throw DatabaseError(message: "the write-ahead log is in use by another connection")
+        }
+    }
+
+    /// An integer pragma such as `page_count`.
+    func pragma(_ name: String) throws -> Int64 { try rows("PRAGMA \(name)").first?[name]?.int ?? 0 }
+
+    /// What one step of `scrubFreePages` overwrites, and so about what the log grows to.
+    private static let scrubStepBytes: Int64 = 4_000_000
+
+    /// Overwrites every free page of the file with zeros, for bytes that were freed with secure
+    /// deletion off and that no VACUUM has removed. The file keeps its size.
+    ///
+    /// SQLite has no command for this, so the pages are put to use: a scratch table takes values of
+    /// zeros until no page is free, and is dropped. In steps with a checkpoint after each, because
+    /// this is for a disk too full for a VACUUM: it needs a few megabytes, where dropping with
+    /// secure deletion on would have needed a log as large as all the freed pages together.
+    ///
+    /// Interrupted or failed, it can simply be run again; a scratch table left behind goes first.
+    func scrubFreePages() throws {
+        try dropScrubTable()
+        // If this fails part of the way, the pages it took go back to being free, for later rows.
+        defer { try? dropScrubTable() }
+        try execute("CREATE TABLE free_page_scrub (id INTEGER PRIMARY KEY, zeros BLOB NOT NULL)")
+        let pageSize = try pragma("page_size")
+        // A value's bytes beyond the first few hundred go to pages of their own, each holding a
+        // 4-byte link and the rest data. SQLite writes only what the value fills, so the last of
+        // them has to be full too, or a page taken over with old content would keep its end. By the
+        // file format that is so for a multiple of a page's data plus this minimum kept in the row.
+        let dataPerPage = pageSize - 4
+        let keptInRow = (pageSize - 12) * 32 / 255 - 23
+        let pagesPerStep = max(Self.scrubStepBytes / pageSize, 1)
+        while case let free = try pragma("freelist_count"), free > 0 {
+            // The last step takes every page that is left, and its row may add a page to the file.
+            try run("INSERT INTO free_page_scrub(zeros) VALUES (zeroblob(?))",
+                    [.integer(min(free, pagesPerStep) * dataPerPage + keptInRow)])
+            try checkpoint()
+        }
+        try dropScrubTable()
+        try checkpoint()
+    }
+
+    /// Without secure deletion: its pages hold zeros, which that would write all over again.
+    func dropScrubTable() throws {
+        try withoutSecureDelete { try run("DROP TABLE IF EXISTS free_page_scrub") }
     }
 
     // MARK: - Statements
