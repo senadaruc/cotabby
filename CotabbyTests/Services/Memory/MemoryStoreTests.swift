@@ -387,6 +387,24 @@ final class MemoryStoreTests: XCTestCase {
         XCTAssertFalse(seen.contains { $0.conversationKey == store.conversationKey(source: "chat", conversationID: "group") })
     }
 
+    /// A mail's audience is addresses, and a chat contact can call themselves by one: only the given
+    /// sources count, and the others do not use up the limit.
+    func test_sameAudienceCanBeLimitedToSources() throws {
+        let store = try makeStore()
+        let start = Date()
+        try store.upsert(source: "outlook", records: [
+            record("mail", "to the boss", me: true, participants: ["boss@example.com"], at: start.addingTimeInterval(-60))
+        ])
+        try store.upsert(source: "whatsapp", records: [record("chat", "hi", sender: "boss@example.com", at: start)])
+        func sources(_ wanted: Set<String>?, limit: Int = 50) throws -> [String] {
+            try store.conversationsSeenBy(audience: ["boss@example.com"], excluding: nil, sources: wanted, limit: limit).map(\.source)
+        }
+        XCTAssertEqual(try sources(nil), ["whatsapp", "outlook"], "no restriction, as before")
+        XCTAssertEqual(try sources(["outlook", "apple_mail"], limit: 1), ["outlook"])
+        XCTAssertEqual(try sources(["apple_mail"]), [])
+        XCTAssertEqual(try sources([]), [], "no source is not every source")
+    }
+
     /// Whole words across the conversations of a source, over what the store hands the index
     /// (before the index was in memory, this was a query over tagged terms).
     func test_keywordIndexOverTheStoreFindsWholeWordsAcrossConversations() throws {

@@ -6,8 +6,9 @@ import Foundation
 ///
 /// What it is for: reading what the quoted message says (who sent it, when, its subject and its
 /// text), as data for a prompt or for an answer to that message. It never chooses which
-/// conversation memory searches: a quote is written by its sender, so conversation memory gives a
-/// mail no scope from it at all (`ConversationScopeResolver`).
+/// conversation memory searches: a quote is written by its sender, so conversation memory
+/// scopes a mail by the compose window's own recipient fields and never by this
+/// (`ConversationScopeResolver`).
 ///
 /// In the field, everything below the client's header is the other person's text, and everything
 /// above it is the user's draft (including anything they pasted). The client writes "On … Ayşe

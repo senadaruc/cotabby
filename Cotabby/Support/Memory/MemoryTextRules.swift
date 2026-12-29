@@ -53,6 +53,36 @@ nonisolated enum MailAudience {
     static func conversationID(thread: String, people: Set<String>) -> String {
         thread + "|" + people.map(ParticipantNormalizer.normalize).sorted().joined(separator: ",")
     }
+
+    /// Whether the conversation stored as `conversationID` is one whose every message went to exactly
+    /// `people` (or, from New Outlook, came from that one person), as its id alone shows.
+    ///
+    /// Why the stored participants are not enough: earlier builds kept a whole thread or topic under
+    /// its bare id and added up everyone seen in it, and messages the mail app has since lost stay
+    /// there. Such a row can list Ayşe and Can while holding a mail only Ayşe got. An id that names
+    /// its audience, or stands for a single message, cannot have been filled that way.
+    static func isConversation(_ conversationID: String, exactlyWith people: Set<String>) -> Bool {
+        guard !people.isEmpty else { return false }
+        if conversationID.hasPrefix("hx") {
+            // New Outlook records name only their sender, so none can speak for several people. The
+            // sender follows the last part of the id; a topic may hold a "|" of its own.
+            guard people.count == 1, let person = people.first else { return false }
+            return conversationID.hasPrefix("hx:")
+                || (conversationID.hasPrefix("hx-topic:")
+                    && conversationID.hasSuffix("|" + ParticipantNormalizer.normalize(person)))
+        }
+        if conversationID.hasPrefix("message-") { return isNumber(conversationID.dropFirst("message-".count)) }
+        // Thread ids are the mail apps' own row numbers, so the first "|" ends the thread even when an
+        // address holds another one.
+        guard let bar = conversationID.firstIndex(of: "|") else { return false }
+        let thread = conversationID[..<bar]
+        return isNumber(thread.hasPrefix("thread-") ? thread.dropFirst("thread-".count) : thread)
+            && conversationID == Self.conversationID(thread: String(thread), people: people)
+    }
+
+    private static func isNumber(_ text: Substring) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+    }
 }
 
 /// Removes secrets and boilerplate before a message is stored: anything stored can surface in a

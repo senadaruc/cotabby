@@ -650,6 +650,118 @@ final class MemoryEngineTests: XCTestCase {
         XCTAssertTrue(engine.search(query: "release", scope: scope("Avery Stone", ["teams"])).hits.isEmpty)
     }
 
+    // MARK: - A mail's audience
+
+    private func mail(_ conversation: String, _ text: String, _ people: [String]) -> MemoryIngestRecord {
+        record(conversation, text, title: "Invoice", participants: people, subject: "Invoice")
+    }
+
+    private func audience(_ people: [String], _ sources: [String], title: String? = nil) -> MemoryEngine.Scope {
+        var scope = MemoryEngine.Scope()
+        scope.audience = people
+        scope.sources = sources
+        scope.title = title
+        return scope
+    }
+
+    /// Mail to exactly the people being written to is found, whatever its thread; mail with anyone
+    /// more or anyone less is not, with the keyword index and with the store's fallback.
+    func test_aMailsAudienceFindsOnlyMailWithExactlyThosePeople() throws {
+        let engine = try makeEngine(sources: ["apple_mail", "outlook"])
+        try engine.ingest(source: "apple_mail", records: [
+            mail("7|ayse@example.com", "invoice for ayse", ["ayse@example.com"]),
+            mail("7|ayse@example.com,can@example.com", "invoice for both", ["ayse@example.com", "can@example.com"]),
+            mail("message-9", "invoice without a thread", ["ayse@example.com"]),
+            mail("8|can@example.com", "invoice for can", ["can@example.com"])
+        ], cursor: nil)
+        try engine.ingest(source: "outlook", records: [
+            mail("hx-topic:invoice|ayse@example.com", "invoice from ayse", ["ayse@example.com"]),
+            mail("hx:own|me@example.com", "invoice of my own", [])
+        ], cursor: nil)
+        let both = ["apple_mail", "outlook"]
+        func found(_ people: [String], _ sources: [String], title: String? = nil) -> Set<String> {
+            let result = engine.search(query: "invoice", scope: audience(people, sources, title: title))
+            XCTAssertEqual(result.scope, "audience")
+            XCTAssertNil(result.conversation)
+            return Set(result.hits.map(\.text))
+        }
+        for built in [false, true] {
+            if built { try buildKeywords(engine) }
+            let ayse: Set<String> = ["invoice for ayse", "invoice without a thread", "invoice from ayse"]
+            XCTAssertEqual(found(["ayse@example.com"], both), ayse)
+            XCTAssertEqual(found(["ayse@example.com"], both, title: "Invoice"), ayse, "a title changes nothing")
+            XCTAssertEqual(found(["ayse@example.com"], ["outlook"]), ["invoice from ayse"], "only the app's own sources")
+            XCTAssertEqual(found(["can@example.com", "ayse@example.com"], both), ["invoice for both"])
+            XCTAssertEqual(found(["ayse@example.com", "can@example.com", "deniz@example.com"], both), [])
+            XCTAssertEqual(found(["deniz@example.com"], both), [])
+        }
+        XCTAssertEqual(found([], both), [], "no audience is nobody, not everybody")
+        XCTAssertEqual(found(["ayse@example.com", " "], both), [], "a recipient that was not understood")
+        var exploring = audience(["can@example.com"], both)
+        exploring.global = true
+        XCTAssertEqual(engine.search(query: "invoice", scope: exploring).hits.map(\.text), ["invoice for can"], "never widened")
+    }
+
+    /// The vector side goes through the same filter as the keyword side.
+    func test_aMailsAudienceLimitsTheSearchByMeaningToo() async throws {
+        let engine = try makeEngine(sources: ["apple_mail"], embedding: FakeEmbedder())
+        try engine.updateConfiguration { $0.index.vectorWeight = 1 }
+        try engine.ingest(source: "apple_mail", records: [
+            mail("7|ayse@example.com", "invoice for ayse", ["ayse@example.com"]),
+            mail("7|can@example.com", "invoice for can", ["can@example.com"])
+        ], cursor: nil)
+        try engine.start()
+        defer { engine.stop() }
+        try await waitUntil("indexed") { engine.status.passages == 2 }
+        let hits = engine.search(query: "invoice", scope: audience(["ayse@example.com"], ["apple_mail"])).hits
+        XCTAssertEqual(hits.map(\.text), ["invoice for ayse"])
+        XCTAssertEqual(hits.map(\.via), ["vector"])
+    }
+
+    func test_aMailsAudienceNeverSearchesChatsOrSourcesThatAreOff() throws {
+        let engine = try makeEngine(sources: ["whatsapp", "apple_mail", "outlook"])
+        try engine.ingest(source: "whatsapp", records: [record("c1", "invoice in a chat", sender: "ayse@example.com")], cursor: nil)
+        try engine.ingest(source: "outlook", records: [
+            mail("thread-1|ayse@example.com", "invoice in outlook", ["ayse@example.com"])
+        ], cursor: nil)
+        try engine.updateConfiguration { $0.sources["outlook"]?.enabled = false }
+        try buildKeywords(engine)
+        let everySource = audience(["ayse@example.com"], ["whatsapp", "apple_mail", "outlook"])
+        XCTAssertTrue(engine.search(query: "invoice", scope: everySource).hits.isEmpty)
+        XCTAssertTrue(engine.search(query: "invoice", scope: audience(["ayse@example.com"], [])).hits.isEmpty)
+        try engine.updateConfiguration { $0.sources["outlook"]?.enabled = true }
+        XCTAssertEqual(engine.search(query: "invoice", scope: everySource).hits.map(\.text), ["invoice in outlook"])
+    }
+
+    /// An earlier build kept a whole thread under its bare id with everyone ever on it: a mail only
+    /// Ayşe got must not come up in a mail to Ayşe and Can.
+    func test_aThreadAnEarlierBuildMergedIsNotSearchedByAudience() throws {
+        let engine = try makeEngine(sources: ["apple_mail", "outlook"])
+        try engine.ingest(source: "apple_mail", records: [
+            mail("7", "invoice only ayse got", ["ayse@example.com"]),
+            mail("7", "invoice both got", ["ayse@example.com", "can@example.com"])
+        ], cursor: nil)
+        try engine.ingest(source: "outlook", records: [
+            mail("thread-7", "classic invoice", ["ayse@example.com", "can@example.com"]),
+            mail("hx-topic:invoice", "invoice from ayse", ["ayse@example.com"]),
+            mail("hx-topic:invoice", "invoice from can", ["can@example.com"])
+        ], cursor: nil)
+        try buildKeywords(engine)
+        let scope = audience(["ayse@example.com", "can@example.com"], ["apple_mail", "outlook"])
+        XCTAssertTrue(engine.search(query: "invoice", scope: scope).hits.isEmpty)
+    }
+
+    func test_scopesWithDifferentAudiencesAreDifferent() {
+        let ayse = audience(["ayse@example.com"], ["apple_mail"])
+        XCTAssertEqual(ayse, audience(["ayse@example.com"], ["apple_mail"]))
+        XCTAssertNotEqual(ayse, audience(["can@example.com"], ["apple_mail"]))
+        var none = ayse
+        none.audience = nil
+        XCTAssertNotEqual(ayse, none)
+        XCTAssertEqual(Set([ayse, audience(["can@example.com"], ["apple_mail"]), none]).count, 3)
+        XCTAssertNotEqual(ayse.hashValue, none.hashValue)
+    }
+
     // MARK: - Exploring search (Playground)
 
     func test_exploringSearchCoversOnlyTheRequestedEnabledSources() throws {

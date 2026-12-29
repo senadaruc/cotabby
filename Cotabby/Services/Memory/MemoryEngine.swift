@@ -14,7 +14,8 @@ import Logging
 ///   task fills `KeywordIndex` from the stored messages once per launch, as nothing about their
 ///   words is kept on disk.
 /// - **Search**: the scope rule suggestions rely on (this conversation, then conversations with
-///   exactly the same people, never a guess on an ambiguous title), the wider search answers use
+///   exactly the same people, never a guess on an ambiguous title; for a mail being written, only
+///   stored mail with exactly its recipients), the wider search answers use
 ///   (any conversation of the sources the user marked for answers, plus the one being answered),
 ///   and the Playground's exploring search over every enabled source.
 ///
@@ -79,11 +80,15 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
         var sources: [String] = []
         /// An exact conversation (the Playground's picker).
         var conversation: (source: String, conversationID: String)?
+        /// The recipients of the mail being written: only stored mail with exactly these people is
+        /// searched, and `title` is ignored. Set by `MemoryRetriever` alone.
+        var audience: [String]?
         /// Everything (the Playground's exploring mode; suggestions never use it).
         var global = false
 
         static func == (lhs: Scope, rhs: Scope) -> Bool {
             lhs.title == rhs.title && lhs.sources == rhs.sources && lhs.global == rhs.global
+                && lhs.audience == rhs.audience
                 && lhs.conversation?.source == rhs.conversation?.source
                 && lhs.conversation?.conversationID == rhs.conversation?.conversationID
         }
@@ -92,6 +97,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             hasher.combine(title)
             hasher.combine(sources)
             hasher.combine(global)
+            hasher.combine(audience)
             hasher.combine(conversation?.source)
             hasher.combine(conversation?.conversationID)
         }
@@ -149,7 +155,7 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
     private let wakeLock = NSLock()
     private var wakeRequested = false
 
-    /// Mail sources: searched as a conversation only by exact id, never by title.
+    /// Mail sources: searched as a conversation only by exact id or exact audience, never by title.
     static let mailSources: Set<String> = ["apple_mail", "outlook"]
 
     /// Messages read per indexing step, and passages embedded per native call (small, so a query
@@ -1138,13 +1144,20 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     /// A suggestion's search: the conversation the window names, then, only when that has too few
     /// matches, conversations with exactly the same people. An unknown or ambiguous conversation
-    /// returns nothing, never wider results.
+    /// returns nothing, never wider results. A mail's search goes by its recipients instead
+    /// (`audienceSearch`).
     func search(query: String, scope: Scope, topK: Int? = nil) -> MemorySearchResult {
         let started = Date()
         let topK = min(max(topK ?? configuration.index.topK, 1), 20)
         let enabled = Set(enabledSources)
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
+
+        // Before the exploring search: a scope that names an audience is never widened past it.
+        if let audience = scope.audience, scope.conversation == nil {
+            let hits = audienceSearch(query: trimmed, audience: audience, sources: enabled.intersection(scope.sources), topK: topK)
+            return result("audience", nil, hits, started)
+        }
 
         if scope.global {
             let wanted = scope.sources.isEmpty ? enabled : enabled.intersection(scope.sources)
@@ -1238,6 +1251,25 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
 
     // MARK: - Search internals
 
+    /// Stored mail of `sources` whose people are exactly `audience`. Nothing else is tried when that
+    /// finds little: anything wider was read by someone who does not get this mail, or not read by
+    /// someone who does.
+    private func audienceSearch(query: String, audience: [String], sources: Set<String>, topK: Int) -> [MemorySearchResult.Hit] {
+        let people = Set(audience.map(ParticipantNormalizer.normalize))
+        // The store skips a blank name; here it would mean a recipient who was not understood.
+        guard !people.isEmpty, !people.contains("") else { return [] }
+        let seen = (try? store.conversationsSeenBy(
+            audience: audience, excluding: nil, sources: sources.intersection(Self.mailSources)
+        )) ?? []
+        let conversations = seen.filter {
+            MailAudience.isConversation(
+                store.conversationName(source: $0.source, conversationKey: $0.conversationKey).id, exactlyWith: people
+            )
+        }
+        guard !conversations.isEmpty else { return [] }
+        return scopedHybrid(query: query, conversations: conversations, topK: topK)
+    }
+
     /// The conversation a scope names: an exact id, or a title matched only within the app's
     /// sources. A title shared by several conversations cannot say which one is being written in,
     /// and guessing would hand one conversation's messages to another, so ambiguous means none.
@@ -1246,8 +1278,8 @@ nonisolated final class MemoryEngine: @unchecked Sendable {
             guard enabled.contains(exact.source) else { return nil }
             return try? store.conversation(source: exact.source, conversationID: exact.conversationID)
         }
-        // A mail subject never names a thread: it does not say who the mail is for, and nothing the
-        // engine is given can (see `ConversationScopeResolver.scope`).
+        // A mail subject never names a thread: it does not say who the mail is for. Only a scope's
+        // `audience` does, and that never comes here (see `ConversationScopeResolver.scope`).
         let sources = scope.sources.filter { enabled.contains($0) && !Self.mailSources.contains($0) }
         guard let title = scope.title, !title.isEmpty, !sources.isEmpty,
               let found = try? store.findConversations(title: title, sources: sources) else { return nil }

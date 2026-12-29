@@ -8,35 +8,45 @@ import Foundation
 /// stated once here, without AppKit or the engine, and pinned by tests. The retriever
 /// (`MemoryRetriever`) only applies them.
 
-/// The conversation a field belongs to: what memory's search is scoped to.
+/// What memory's search is scoped to: the conversation a field belongs to, or for a mail being
+/// written, the people it goes to.
 nonisolated struct ConversationScope: Equatable, Hashable, Sendable {
-    /// The chat name as the app shows it; memory matches it within `sources`.
+    /// The chat name as the app shows it; memory matches it within `sources`. Empty for a mail.
     let title: String
     /// The memory sources that serve the focused app (`whatsapp` for WhatsApp, `teams` for Teams).
     /// Title matching never crosses into other apps' history.
     let sources: [String]
+    /// A mail's recipients: only stored mail with exactly these people may be searched. Nil for a chat.
+    var audience: [String]?
 }
 
 nonisolated enum ConversationScopeResolver {
     /// The scope for a focused field, or nil when memory has nothing to say about it: the app has no
-    /// enabled memory source, the window does not name a conversation, or the app is a mail client.
+    /// enabled memory source, the window does not name a conversation, or it is a mail whose
+    /// recipients are not known for certain.
     ///
     /// The title is the focused field's window title (`FocusedInputContext.windowTitle`); Teams'
     /// title is parsed for the open chat.
     ///
-    /// Mail gets no conversation scope. A compose window's title is only the subject, which does
-    /// not say who the mail is for ("Invoice" to one customer must not draw on the "Invoice" thread
-    /// with another), and everything in the body, the quoted original's header included, can be
-    /// shaped by the other person (their display name, their text), so no audience read from it can
-    /// be trusted. A mail scope needs a source the sender cannot write: the compose window's own
-    /// To and Cc fields, read through Accessibility, which is a follow-up. Mail is still synced, and
-    /// the Playground can search it.
+    /// Mail is scoped by its audience, never by a title. A compose window's title is only the
+    /// subject, which does not say who the mail is for ("Invoice" to one customer must not draw on
+    /// the "Invoice" thread with another), and everything in the body, the quoted original's header
+    /// included, can be shaped by the other person (their display name, their text). Only
+    /// `recipients`, read from the compose window's own To, Cc and Bcc fields, say who will read the
+    /// text; without them a mail has no scope.
+    ///
+    /// Only `MemoryRetriever` passes `recipients`. A rewrite can be sent to an endpoint and an answer
+    /// has rules of its own, so both leave it out and get nothing for mail. Other apps ignore it.
     static func scope(
         bundleIdentifier: String,
         conversationTitle: String?,
-        sourcesByBundle: [String: [String]]
+        sourcesByBundle: [String: [String]],
+        recipients: ComposeRecipients? = nil
     ) -> ConversationScope? {
-        guard !mailBundleIdentifiers.contains(bundleIdentifier) else { return nil }
+        if mailBundleIdentifiers.contains(bundleIdentifier) {
+            guard let recipients, let sources = sourcesByBundle[bundleIdentifier], !sources.isEmpty else { return nil }
+            return ConversationScope(title: "", sources: sources, audience: recipients.addresses)
+        }
         let raw = conversationTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let named = teamsBundleIdentifiers.contains(bundleIdentifier) ? teamsConversationTitle(raw) : raw
         guard let sources = sourcesByBundle[bundleIdentifier], !sources.isEmpty,
@@ -80,10 +90,11 @@ nonisolated enum ConversationScopeResolver {
     /// The search text for a field: complete 8-word blocks of what has been typed (so the query, and
     /// with it the cached result, stays the same while a block is being typed), or the conversation
     /// title alone before the first block exists, which already finds the conversation's recent
-    /// context.
+    /// context. A mail has no such title (its subject is no safe stand-in), so its query is empty,
+    /// and nothing is searched, until the first block is complete.
     static func query(precedingText: String, scope: ConversationScope) -> String {
         let stable = TypingHistoryQuery.stableText(from: precedingText)
-        return stable.isEmpty ? scope.title : stable
+        return stable.isEmpty && scope.audience == nil ? scope.title : stable
     }
 }
 

@@ -6,6 +6,34 @@ import XCTest
 /// conversations and people by. A change here changes what existing stored data means (its keys and
 /// what was redacted), so the cases are exact.
 final class MemoryTextRulesTests: XCTestCase {
+    /// Which stored mail conversations can be trusted to hold only what exactly these people saw.
+    func test_onlyMailIdsThatCarryTheirOwnAudienceStandForIt() {
+        let both: Set<String> = ["ayse@example.com", "can@example.com"]
+        func accepts(_ id: String, _ people: Set<String> = ["ayse@example.com"]) -> Bool {
+            MailAudience.isConversation(id, exactlyWith: people)
+        }
+        XCTAssertTrue(accepts(AppleMailHistoryReader.conversationID(thread: 7, rowID: 1, people: ["ayse@example.com"])))
+        XCTAssertTrue(accepts(AppleMailHistoryReader.conversationID(thread: 7, rowID: 1, people: both), both))
+        XCTAssertTrue(accepts(MailAudience.conversationID(thread: "thread-7", people: both), both))
+        XCTAssertTrue(accepts(AppleMailHistoryReader.conversationID(thread: nil, rowID: 1, people: both), both))
+        XCTAssertTrue(accepts(OutlookHistoryReader.hxConversation(
+            messageID: "m1", topic: "A | B", sender: "ayse@example.com", isOwnAddress: false).id))
+        XCTAssertTrue(accepts(OutlookHistoryReader.hxConversation(
+            messageID: "m1", topic: nil, sender: "ayse@example.com", isOwnAddress: false).id))
+
+        XCTAssertFalse(accepts("7"), "an earlier build's whole thread")
+        XCTAssertFalse(accepts("thread-7", both))
+        XCTAssertFalse(accepts("hx-topic:invoice"), "an earlier build's whole topic")
+        XCTAssertFalse(accepts("hx-topic:invoice|can@example.com"))
+        XCTAssertFalse(accepts("hx-topic:invoice|can@example.com", both), "one sender cannot speak for two people")
+        XCTAssertFalse(accepts("hx:m1", both))
+        XCTAssertFalse(accepts("7|ayse@example.com", both))
+        XCTAssertFalse(accepts("7|ayse@example.com,can@example.com"))
+        XCTAssertFalse(accepts("7|", []))
+        XCTAssertFalse(accepts("message-"))
+        XCTAssertFalse(accepts("something|ayse@example.com"))
+    }
+
     func test_scrubRedactsSecretsAndDropsOneTimeCodes() {
         XCTAssertNil(MemoryTextScrubber.scrub("Your verification code is 482913"))
         XCTAssertNil(MemoryTextScrubber.scrub("Doğrulama kodu: 4829"))

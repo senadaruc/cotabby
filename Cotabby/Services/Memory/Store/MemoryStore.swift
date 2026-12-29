@@ -1051,22 +1051,32 @@ nonisolated final class MemoryStore: @unchecked Sendable {
     /// Ayşe (her mail thread); a mail thread with several people only on threads with exactly them.
     /// Chat groups (Teams, WhatsApp) carry a marker of their own among their participants, so a
     /// group never matches a 1:1 chat or another group.
-    func conversationsSeenBy(audience: [String], excluding: (source: String, conversationKey: String)?, limit: Int = 50) throws
-        -> [(source: String, conversationKey: String)] {
+    ///
+    /// `sources` keeps other sources out (nil: any source; empty: none). It matters when `audience`
+    /// is mail addresses: a chat contact's display name is a participant too, and a contact can call
+    /// themselves by someone else's address. Filtered in the query, so conversations of other sources
+    /// never use up `limit`.
+    func conversationsSeenBy(
+        audience: [String], excluding: (source: String, conversationKey: String)?, sources: Set<String>? = nil, limit: Int = 50
+    ) throws -> [(source: String, conversationKey: String)] {
         let tags = Array(Set(audience.filter { !ParticipantNormalizer.normalize($0).isEmpty }.map(participantTag))).sorted()
-        guard !tags.isEmpty else { return [] }
+        guard !tags.isEmpty, sources?.isEmpty != true else { return [] }
         lock.lock()
         defer { lock.unlock() }
         let placeholders = tags.map { _ in "?" }.joined(separator: ",")
+        let wanted = (sources ?? []).sorted()
+        let sourceFilter = wanted.isEmpty ? "" : "WHERE p.source IN (\(wanted.map { _ in "?" }.joined(separator: ",")))"
         let rows = try database.rows(
             """
             SELECT p.source, p.conv_key FROM participants p
             JOIN conversations c ON c.source = p.source AND c.conv_key = p.conv_key
+            \(sourceFilter)
             GROUP BY p.source, p.conv_key
             HAVING COUNT(DISTINCT p.participant_tag) = ? AND SUM(p.participant_tag IN (\(placeholders))) = ?
             ORDER BY MAX(c.last_timestamp) DESC LIMIT ?
             """,
-            [.integer(Int64(tags.count))] + tags.map { .text($0) } + [.integer(Int64(tags.count)), .integer(Int64(limit))]
+            wanted.map { .text($0) } + [.integer(Int64(tags.count))] + tags.map { .text($0) }
+                + [.integer(Int64(tags.count)), .integer(Int64(limit))]
         )
         return rows.compactMap { row in
             guard let source = row["source"]?.string, let convKey = row["conv_key"]?.string else { return nil }

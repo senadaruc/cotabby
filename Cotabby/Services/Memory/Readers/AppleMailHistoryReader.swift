@@ -10,8 +10,8 @@ import Foundation
 ///
 /// Mapping to memory records:
 /// - Conversation: Mail's own thread (`conversation_id`) with the message's people, titled with the
-///   thread's subject without its "Re:"/"Fwd:" prefix (what the Playground lists; suggestions do
-///   not look mail threads up by subject, see `ConversationScopeResolver`). Mail joins a thread by
+///   thread's subject without its "Re:"/"Fwd:" prefix (what the Playground lists; suggestions
+///   look mail up by its people, never by subject, see `ConversationScopeResolver`). Mail joins a thread by
 ///   References/In-Reply-To headers and subjects, which any sender controls, so a thread id alone
 ///   could fold an outsider's mail (and later replies to them) into a thread they never saw; each
 ///   audience within a thread is therefore its own conversation (`conversationID`).

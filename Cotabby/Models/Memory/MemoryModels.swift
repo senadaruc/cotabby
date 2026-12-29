@@ -198,7 +198,7 @@ nonisolated struct MemorySearchResult: Equatable, Sendable {
         var id: String { recordId }
     }
 
-    /// "conversation", "person", "global", "answer", or "none" when the conversation was not recognized.
+    /// "conversation", "person", "audience", "global", "answer", or "none" when the conversation was not recognized.
     let scope: String
     let conversation: MemoryConversation?
     let elapsedMs: Double
