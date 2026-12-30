@@ -175,9 +175,10 @@ nonisolated final class MemoryDatabase {
     /// An integer pragma such as `page_count`.
     func pragma(_ name: String) throws -> Int64 { try rows("PRAGMA \(name)").first?[name]?.int ?? 0 }
 
-    /// How many bytes at the end of every page this file leaves unused. Usually 0, but the SQLite of
-    /// macOS reserves 12 in the files it creates. No pragma reports it; the file header does (byte
-    /// 20), and this asks SQLite for what it read there.
+    /// How many bytes at the end of every page this file leaves unused. Often 0, but it is a property
+    /// of the file, set by the SQLite that created it, and builds shipped with macOS have reserved 12.
+    /// No pragma reports it; the file header does (byte 20), and this asks SQLite for what it read
+    /// there.
     func reservedBytesPerPage() throws -> Int64 {
         var reserved: Int32 = -1  // Asks; 0 or more would set it.
         guard sqlite3_file_control(handle, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserved) == SQLITE_OK,

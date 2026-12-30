@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SQLite3
 import XCTest
 @testable import Cotabby
 
@@ -423,11 +424,23 @@ final class MemoryStoreTests: XCTestCase {
     }
 
     /// Overwriting the free pages counts a page as SQLite does, without the bytes the file reserves
-    /// at its end (12 in files macOS creates): counted too large, every step would spill over into
-    /// more pages than are free and grow the file.
+    /// at its end: counted too large, a step spills over into more pages than are free and grows the
+    /// file. With none reserved, and with the 12 that files made by some macOS versions have.
     func test_scrubbingUsesExactlyTheFreePages() throws {
-        let path = directory.appendingPathComponent("scrub.sqlite").path
+        try assertScrubbingUsesExactlyTheFreePages(reserved: 0)
+        try assertScrubbingUsesExactlyTheFreePages(reserved: 12)
+    }
+
+    private func assertScrubbingUsesExactlyTheFreePages(reserved: Int32) throws {
+        let path = directory.appendingPathComponent("scrub-\(reserved).sqlite").path
         let marker = Data("old-word-tag".utf8)
+        // The layout is fixed when the first page is written.
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &handle), SQLITE_OK)
+        var bytes = reserved
+        XCTAssertEqual(sqlite3_file_control(handle, "main", SQLITE_FCNTL_RESERVE_BYTES, &bytes), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(handle, "PRAGMA page_size = 4096; VACUUM; CREATE TABLE first(x)", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(handle)
         do {
             let database = try MemoryDatabase(path: path)
             try database.execute("CREATE TABLE old (tag TEXT NOT NULL)")
@@ -441,11 +454,12 @@ final class MemoryStoreTests: XCTestCase {
         }
         let header = try Data(contentsOf: URL(fileURLWithPath: path)).prefix(21)
         let database = try MemoryDatabase(path: path)
-        XCTAssertEqual(try database.reservedBytesPerPage(), Int64(header[20]))
+        XCTAssertEqual(Int32(header[20]), reserved, "the fixture has the layout it is meant to")
+        XCTAssertEqual(try database.reservedBytesPerPage(), Int64(reserved))
         let pages = try database.pragma("page_count")
         XCTAssertGreaterThan(try database.pragma("freelist_count"), 1000, "more than one step of them")
         try database.scrubFreePages()
-        XCTAssertLessThanOrEqual(try database.pragma("page_count"), pages + 1)
+        XCTAssertLessThanOrEqual(try database.pragma("page_count"), pages + 1, "\(reserved) reserved")
         XCTAssertEqual(try database.rows("PRAGMA integrity_check"), [["integrity_check": .text("ok")]])
         XCTAssertNil(try Data(contentsOf: URL(fileURLWithPath: path)).range(of: marker))
     }
