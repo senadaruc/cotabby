@@ -461,7 +461,10 @@ final class MemoryStoreTests: XCTestCase {
         try database.scrubFreePages()
         XCTAssertLessThanOrEqual(try database.pragma("page_count"), pages + 1, "\(reserved) reserved")
         XCTAssertEqual(try database.rows("PRAGMA integrity_check"), [["integrity_check": .text("ok")]])
-        XCTAssertNil(try Data(contentsOf: URL(fileURLWithPath: path)).range(of: marker))
+        // The log is there while the connection is open, and must not have kept a copy either.
+        for suffix in ["", "-wal"] {
+            XCTAssertNil(try Data(contentsOf: URL(fileURLWithPath: path + suffix)).range(of: marker), "\(reserved) reserved, \(suffix)")
+        }
     }
 
     func test_nothingPersonalIsReadableOnDisk() throws {
